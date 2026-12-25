@@ -6,7 +6,7 @@ import { createServer, get } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { EnvoyProxy, normalizeBootstrap } from 'envoy-typescript';
-import { startControlPlane, bootstrap, compile, typeUrls } from '../dist/index.js';
+import { startControlPlane, bootstrap, compile, parseManifests, typeUrls } from '../dist/index.js';
 
 const fixture = readFileSync(new URL('../examples/reviews.yaml', import.meta.url), 'utf8');
 async function listen(handler) {
@@ -121,6 +121,36 @@ for (const native of [false, true])
         );
         plane.update(next.replace('version: v2', 'version: v3').replace('version: v1', 'version: v2'));
         await until(async () => assert.equal((await request(port)).body, 'stable:/'), debug);
+        const affinity = parseManifests(input);
+        affinity[1].spec.trafficPolicy = {
+          loadBalancer: { consistentHash: { httpHeaderName: 'x-customer' } },
+        };
+        delete affinity[2].spec.http[2].route[0].destination.subset;
+        const sticky = plane.update(affinity);
+        await until(
+          async () =>
+            assert(
+              events.some((e) => e.kind === 'ack' && e.typeUrl === typeUrls.routes && e.version === sticky),
+            ),
+          debug,
+        );
+        await until(
+          async () =>
+            assert(
+              events.some((e) => e.kind === 'ack' && e.typeUrl === typeUrls.clusters && e.version === sticky),
+            ),
+          debug,
+        );
+        const routes = new Map();
+        for (let i = 0; i < 64 && (i < 6 || new Set(routes.values()).size < 2); i++) {
+          const id = 'customer-' + i;
+          const res = await request(port, '/cart', { 'x-customer': id });
+          assert.equal(res.status, 200, debug());
+          routes.set(id, res.body);
+        }
+        assert.equal(new Set(routes.values()).size, 2, debug());
+        for (const [id, body] of routes)
+          assert.equal((await request(port, '/cart', { 'x-customer': id })).body, body, debug());
         assert.deepEqual(
           events.filter((e) => e.kind === 'nack'),
           [],

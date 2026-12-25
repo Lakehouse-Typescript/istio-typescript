@@ -1,15 +1,28 @@
+import { authorizationFilters } from './authorization.js';
 import { downstreamSocket } from './tls.js';
 import { isIP } from 'node:net';
 import {
   key,
   parseManifests,
   type Labels,
+  type Resource,
   type DownstreamTls,
   type Match,
   type OfKind,
   type Target,
 } from './manifest.js';
-import { ads, check, clusterName, clustersFor, fqdn, matches, of, registry, socket } from './registry.js';
+import {
+  ads,
+  check,
+  clusterName,
+  clustersFor,
+  fqdn,
+  httpHash,
+  matches,
+  of,
+  registry,
+  socket,
+} from './registry.js';
 import { forward, httpRoute } from './routes.js';
 
 export interface CompileOptions {
@@ -57,12 +70,17 @@ function intersect(pattern: string, host: string, ns: string, gatewayNs: string)
 const typed = (type: string) => 'type.googleapis.com/envoy.extensions.filters.' + type;
 
 export function compile(input: string | readonly unknown[], options: CompileOptions = {}): Snapshot {
+  return compileResources(sortedResources(input), options);
+}
+export function sortedResources(input: string | readonly unknown[]) {
   // Kubernetes list order can change between relists. Preserve only the order inside each resource.
-  const resources = parseManifests(input).sort((a, b) => {
+  return parseManifests(input).sort((a, b) => {
     const left = a.kind + '/' + key(a),
       right = b.kind + '/' + key(b);
     return left < right ? -1 : left > right ? 1 : 0;
   });
+}
+export function compileResources(resources: Resource[], options: CompileOptions): Snapshot {
   const namespace = options.namespace ?? 'default',
     domain = options.clusterDomain ?? 'cluster.local';
   const bind = options.bind ?? '127.0.0.1';
@@ -72,6 +90,16 @@ export function compile(input: string | readonly unknown[], options: CompileOpti
   const virtuals = of(resources, 'VirtualService'),
     gateways = of(resources, 'Gateway');
   const warnings: string[] = [];
+  const policies = of(resources, 'AuthorizationPolicy');
+  const gateway = gateways.find((g) => key(g) === selected);
+  if (selected === 'mesh' && policies.length)
+    warnings.push('AuthorizationPolicy applies to gateway listeners; this view serves outbound mesh traffic');
+  for (const service of of(resources, 'Service')) {
+    for (const port of service.spec.ports) {
+      if (port.protocol && port.protocol !== 'TCP')
+        warnings.push('Service ' + key(service) + ': skipped ' + port.protocol + ' port ' + port.port);
+    }
+  }
   const listeners = new Map<number, Listener>();
   function add(port: number, protocol: string, hosts: string[], address = bind, tls?: DownstreamTls) {
     const prior = listeners.get(port),
@@ -88,7 +116,7 @@ export function compile(input: string | readonly unknown[], options: CompileOpti
     for (const service of services.values())
       for (const p of service.ports) add(p.number, p.protocol, [service.host]);
   } else {
-    const gw = gateways.find((g) => key(g) === selected);
+    const gw = gateway;
     check(gw, 'Unknown gateway ' + selected);
     for (const server of gw.spec.servers)
       add(server.port.number, server.port.protocol, server.hosts, options.bind ?? server.bind, server.tls);
@@ -144,6 +172,24 @@ export function compile(input: string | readonly unknown[], options: CompileOpti
       return clusterName(service.host, number, d.subset);
     };
   }
+  function affinity(v: VS, targets: Target[] | undefined, port: number) {
+    let keyPolicy: ReturnType<typeof httpHash>;
+    if (!targets) return;
+    for (const t of targets) {
+      if (targets.length > 1 && !t.weight) continue;
+      const d = t.destination,
+        service = lookup(v, d);
+      const number = d.port?.number ?? (service.ports.length === 1 ? service.ports[0].number : port);
+      const hash = httpHash(service, number, d.subset);
+      if (!hash) continue;
+      check(
+        !keyPolicy || JSON.stringify(hash) === JSON.stringify(keyPolicy),
+        key(v) + ': weighted destinations require a common hash key',
+      );
+      keyPolicy = hash;
+    }
+    return keyPolicy;
+  }
   const result: Snapshot = { ...clustersFor(services), listeners: [], routes: [], warnings };
   const used = new Set<VS>();
   for (const l of listeners.values()) {
@@ -182,7 +228,7 @@ export function compile(input: string | readonly unknown[], options: CompileOpti
             warnings.push(key(v) + ': unreachable HTTP route ' + (r.name ?? i) + ' on port ' + port);
             continue;
           }
-          routes.push(httpRoute(r, m, resolve(v, port)));
+          routes.push(httpRoute(r, m, resolve(v, port), affinity(v, r.route, port)));
           terminal =
             (!m.uri || ('prefix' in m.uri && m.uri.prefix === '/')) &&
             !m.scheme &&
@@ -208,10 +254,16 @@ export function compile(input: string | readonly unknown[], options: CompileOpti
           check(l.hosts.length === 1, 'TCP requires a distinct listener port per service: ' + port);
           tcp ??= { cluster };
         } else if (!vhosts.has(host)) {
+          const hash = httpHash(services.get(host)!, port);
           vhosts.set(host, {
             name: host + ':' + port,
             domains: services.get(host)!.aliases,
-            routes: [{ match: { prefix: '/' }, route: { cluster, timeout: '0s' } }],
+            routes: [
+              {
+                match: { prefix: '/' },
+                route: { cluster, timeout: '0s', ...(hash && { hash_policy: [hash] }) },
+              },
+            ],
           });
         }
       }
@@ -228,6 +280,7 @@ export function compile(input: string | readonly unknown[], options: CompileOpti
         max_direct_response_body_size_bytes: 1048576,
       });
     }
+    const auth = authorizationFilters(policies, gateway, options.labels, l.tcp, l.tls?.mode === 'MUTUAL');
     const filter = l.tcp
       ? {
           name: 'envoy.filters.network.tcp_proxy',
@@ -244,6 +297,7 @@ export function compile(input: string | readonly unknown[], options: CompileOpti
             stat_prefix: 'http_' + port,
             rds: { config_source: ads, route_config_name: name },
             http_filters: [
+              ...auth,
               {
                 name: 'envoy.filters.http.router',
                 typed_config: { '@type': typed('http.router.v3.Router') },
@@ -254,7 +308,7 @@ export function compile(input: string | readonly unknown[], options: CompileOpti
     result.listeners.push({
       name: l.bind + '_' + port,
       address: socket(l.bind, port),
-      filter_chains: [{ ...downstreamSocket(l.tls, l.tcp), filters: [filter] }],
+      filter_chains: [{ ...downstreamSocket(l.tls, l.tcp), filters: [...(l.tcp ? auth : []), filter] }],
     });
   }
   for (const v of virtuals) if (!used.has(v)) warnings.push(key(v) + ': no applicable route for ' + selected);

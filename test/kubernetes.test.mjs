@@ -41,6 +41,12 @@ test(
     await change('/api/v1/namespaces/default/services', {
       kind: 'Service',
       apiVersion: 'v1',
+      metadata: { name: 'metrics' },
+      spec: { ports: [{ name: 'statsd', port: 8125, protocol: 'UDP' }] },
+    });
+    await change('/api/v1/namespaces/default/services', {
+      kind: 'Service',
+      apiVersion: 'v1',
       metadata: { name: 'catalog' },
       spec: { ports: [{ name: 'http', port: 8080, targetPort: 9000 }] },
     });
@@ -49,7 +55,8 @@ test(
     watcher = await watchKubernetes(
       { url, fetch: client, kinds: ['Service', 'Pod', 'EndpointSlice'], onError: (e) => errors.push(e) },
       (resources) => {
-        const { endpoints } = compile(resources);
+        const { endpoints, warnings } = compile(resources);
+        assert(warnings.some((warning) => warning.includes('metrics') && warning.includes('UDP')));
         const assignment = endpoints.find((e) =>
           e.cluster_name.endsWith('catalog.default.svc.cluster.local'),
         );
@@ -128,4 +135,115 @@ test('pagination, split watch records, bookmarks, expired revision, relist and s
   } finally {
     await watcher.close();
   }
+});
+
+test('UDP and SCTP ports coexist with TCP on Services, slices and named container ports', () => {
+  const service = {
+    kind: 'Service',
+    apiVersion: 'v1',
+    metadata: { name: 'dns' },
+    spec: {
+      selector: { app: 'dns' },
+      ports: [
+        { name: 'udp', port: 53, protocol: 'UDP' },
+        { name: 'http', port: 53, targetPort: 'web', protocol: 'TCP' },
+        { port: 90, protocol: 'SCTP' },
+      ],
+    },
+  };
+  const unrelated = {
+    kind: 'Service',
+    apiVersion: 'v1',
+    metadata: { name: 'time' },
+    spec: { ports: [{ port: 123, protocol: 'UDP' }] },
+  };
+  const pod = {
+    kind: 'Pod',
+    apiVersion: 'v1',
+    metadata: { name: 'server', labels: { app: 'dns' } },
+    spec: {
+      containers: [
+        {
+          ports: [
+            { name: 'web', protocol: 'UDP', containerPort: 4000 },
+            { name: 'web', containerPort: 5000 },
+          ],
+        },
+      ],
+    },
+    status: { podIP: '10.0.0.1' },
+  };
+  const items = [service, unrelated, pod];
+  const onlyTcp = compile(items);
+  assert.equal(onlyTcp.clusters.length, 1);
+  assert.deepEqual(
+    onlyTcp.warnings.map((w) => w.split('skipped ')[1]),
+    ['UDP port 53', 'SCTP port 90', 'UDP port 123'],
+  );
+  const port = (s) => s.endpoints[0].endpoints[0].lb_endpoints[0].endpoint.address.socket_address.port_value;
+  assert.equal(port(onlyTcp), 5000);
+  items.push({
+    kind: 'EndpointSlice',
+    apiVersion: 'discovery.k8s.io/v1',
+    metadata: { name: 'dns', labels: { 'kubernetes.io/service-name': 'dns' } },
+    addressType: 'IPv4',
+    ports: [
+      { name: 'http', protocol: 'UDP', port: 7000 },
+      { name: 'http', protocol: 'TCP', port: 8000 },
+    ],
+    endpoints: [{ addresses: ['10.0.0.1'] }],
+  });
+  assert.equal(port(compile(items)), 8000);
+  items.at(-1).ports.pop();
+  assert.deepEqual(compile(items).endpoints[0].endpoints, []);
+  assert.equal(compile([unrelated]).listeners.length, 0);
+  service.spec.ports[1].port = 70000;
+  assert.throws(() => compile(items), /65535/);
+});
+
+test('watch batches related changes, skips bookkeeping and cancels a pending batch on close', async () => {
+  const updates = [],
+    errors = [];
+  let emit;
+  const item = (name, resourceVersion, ip) => ({
+    metadata: { name, resourceVersion },
+    status: { podIP: ip },
+  });
+  const watcher = await watchKubernetes(
+    {
+      url: 'http://localhost',
+      kinds: ['Pod'],
+      batchMs: 15,
+      onError: (e) => errors.push(e),
+      fetch: async (url, init) => {
+        if (!url.searchParams.has('watch'))
+          return Response.json({ metadata: { resourceVersion: '1' }, items: [item('one', '1', '10.0.0.1')] });
+        return new Response(
+          new ReadableStream({
+            start(c) {
+              emit = (object) => c.enqueue(Buffer.from(JSON.stringify({ type: 'MODIFIED', object }) + '\n'));
+              init.signal.addEventListener('abort', () => c.close());
+            },
+          }),
+        );
+      },
+    },
+    (items) => updates.push(items.map((i) => i.status.podIP)),
+  );
+  try {
+    emit(item('one', '2', '10.0.0.1'));
+    await delay(45);
+    assert.equal(updates.length, 1);
+    for (let i = 3; i < 20; i++) emit(item('one', String(i), '10.0.0.' + i));
+    emit(item('two', '20', '10.0.0.20'));
+    await delay(45);
+    assert.deepEqual(updates, [['10.0.0.1'], ['10.0.0.19', '10.0.0.20']]);
+    emit(item('one', '21', '10.0.0.21'));
+    await delay(1);
+  } finally {
+    await watcher.close();
+  }
+  await delay(25);
+  assert.equal(updates.length, 2);
+  assert.deepEqual(errors, []);
 });

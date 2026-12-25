@@ -89,7 +89,7 @@ test(
         '-subj',
         '/CN=reviews.example.test',
         '-addext',
-        'subjectAltName=DNS:reviews.example.test',
+        'subjectAltName=DNS:reviews.example.test,URI:spiffe://cluster.local/ns/shop/sa/reader',
         '-keyout',
         pem,
         '-out',
@@ -113,15 +113,43 @@ test(
     const port = probe.address().port;
     await new Promise((done) => probe.close(done));
     const events = [];
-    const plane = await startControlPlane(mesh(port, backend.address().port, crt, pem), {
-      ...options,
+    const data = mesh(port, backend.address().port, crt, pem);
+    const policy = (name, action, rule) => ({
+      kind: 'AuthorizationPolicy',
+      apiVersion: 'security.istio.io/v1',
+      metadata: { name },
+      spec: { action, rules: [rule] },
+    });
+    const preview = policy('preview-deny-all', 'DENY', {});
+    preview.metadata.annotations = { 'istio.io/dry-run': 'true' };
+    data.push(
+      preview,
+      policy('allow-reader', 'ALLOW', {
+        from: [{ source: { principals: ['cluster.local/ns/shop/sa/reader'], namespaces: ['shop'] } }],
+        to: [{ operation: { methods: ['get'], paths: ['/', '/books*'] } }],
+      }),
+      policy('deny-blocked', 'DENY', { when: [{ key: 'request.headers[x-blocked]', values: ['true'] }] }),
+    );
+    const plane = await startControlPlane(data, {
+      views: { edge: { ...options, clientDnsName: 'reviews.example.test' } },
+      adsTls: { key, cert, clientCa: cert },
       port: 0,
       onEvent: (e) => events.push(e),
     });
     t.after(() => plane.close());
     const child = spawn(process.env.ENVOY_BIN, [
       '--config-yaml',
-      JSON.stringify(bootstrap(plane.port)),
+      JSON.stringify(
+        bootstrap(plane.port, {
+          nodeId: 'edge',
+          adsTls: {
+            caCertificates: crt,
+            clientCertificate: crt,
+            privateKey: pem,
+            serverName: 'reviews.example.test',
+          },
+        }),
+      ),
       '--disable-hot-restart',
       '--concurrency',
       '1',
@@ -137,14 +165,15 @@ test(
         await once(child, 'exit');
       }
     });
-    function request(identity) {
+    function request(identity, path = '/', headers = {}) {
       return new Promise((resolve, reject) => {
         get(
           {
             host: '127.0.0.1',
             port,
             servername: 'reviews.example.test',
-            headers: { host: 'reviews.example.test' },
+            path,
+            headers: { host: 'reviews.example.test', ...headers },
             agent: false,
             signal: AbortSignal.timeout(1000),
             ca: cert,
@@ -153,7 +182,7 @@ test(
           (res) => {
             let body = '';
             res.on('data', (b) => (body += b));
-            res.on('end', () => resolve(body));
+            res.on('end', () => resolve(res.statusCode === 200 ? body : res.statusCode));
           },
         ).on('error', reject);
       });
@@ -169,7 +198,82 @@ test(
       [],
       logs,
     );
+    assert(
+      events.some((e) => e.kind === 'ack' && e.typeUrl.endsWith('RouteConfiguration')),
+      logs + JSON.stringify(events),
+    );
     assert.equal(await request({ key, cert }), 'authenticated', logs);
+    assert.equal(await request({ key, cert }, '/books?limit=2'), 'authenticated');
+    assert.equal(await request({ key, cert }, '/books', { 'x-blocked': 'true' }), 403);
+    assert.equal(await request({ key, cert }, '/private'), 403);
+    const next = data.at(-2);
+    next.spec.rules[0].from[0].source.principals = ['cluster.local/ns/shop/sa/other'];
+    plane.update(data);
+    for (let i = 0; i < 100 && (await request({ key, cert })) !== 403; i++) await delay(25);
+    assert.equal(await request({ key, cert }), 403);
     await assert.rejects(request({}), /certificate required|socket hang up|handshake failure|ECONNRESET/i);
+  },
+);
+
+test(
+  'ADS verifies its client certificate and binds DNS identities to exact workload views',
+  { timeout: 10000 },
+  async (t) => {
+    const grpc = await import('@grpc/grpc-js');
+    const { definition, typeUrls } = await import('../dist/discovery.js');
+    const dir = mkdtempSync(join(tmpdir(), 'ads-test-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const crt = join(dir, 'ads.crt'),
+      pem = join(dir, 'ads.key');
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'ec',
+        '-pkeyopt',
+        'ec_paramgen_curve:prime256v1',
+        '-nodes',
+        '-days',
+        '1',
+        '-subj',
+        '/CN=ads.test',
+        '-addext',
+        'subjectAltName=DNS:ads.test,DNS:blue.test,IP:127.0.0.1',
+        '-keyout',
+        pem,
+        '-out',
+        crt,
+      ],
+      { stdio: 'ignore' },
+    );
+    const cert = readFileSync(crt),
+      key = readFileSync(pem);
+    const views = { blue: { clientDnsName: 'blue.test' }, green: { clientDnsName: 'green.test' } };
+    await assert.rejects(startControlPlane([], { port: 0, views }), /requires ADS mutual TLS/);
+    const plane = await startControlPlane([], { port: 0, views, adsTls: { cert, key, clientCa: cert } });
+    t.after(() => plane.close());
+    const Client = grpc.makeGenericClientConstructor(definition, 'ADS');
+    function open(id, credentials) {
+      const client = new Client('127.0.0.1:' + plane.port, credentials, {
+        'grpc.ssl_target_name_override': 'ads.test',
+      });
+      const stream = client.stream();
+      stream.on('error', () => {});
+      t.after(() => {
+        stream.cancel();
+        client.close();
+      });
+      stream.write({ node: { id }, type_url: typeUrls.clusters });
+      return stream;
+    }
+    const verified = grpc.credentials.createSsl(cert, key, cert);
+    const allowed = open('blue', verified);
+    assert.equal((await once(allowed, 'data'))[0].version_info, plane.viewVersions.blue);
+    const denied = open('green', verified);
+    assert.equal((await once(denied, 'error'))[0].code, grpc.status.PERMISSION_DENIED);
+    const missing = open('blue', grpc.credentials.createSsl(cert));
+    assert.equal((await once(missing, 'error'))[0].code, grpc.status.UNAVAILABLE);
   },
 );

@@ -64,3 +64,33 @@ test(
     assert.equal(code, 0);
   },
 );
+
+test('CLI generates verified ADS bootstraps and rejects incomplete TLS settings', () => {
+  const result = cli(
+    'bootstrap',
+    '--node-id',
+    'blue',
+    '--ads-server-name',
+    'ads.test',
+    '--ads-ca',
+    'root.pem',
+    '--ads-cert',
+    'client.crt',
+    '--ads-key',
+    'client.key',
+  );
+  assert.equal(result.status, 0, result.stderr);
+  const config = JSON.parse(result.stdout);
+  assert.equal(config.node.id, 'blue');
+  const ctx = config.static_resources.clusters[0].transport_socket.typed_config;
+  assert.equal(ctx.sni, 'ads.test');
+  assert.equal(ctx.common_tls_context.validation_context.trusted_ca.filename, 'root.pem');
+  assert.equal(ctx.common_tls_context.tls_certificates[0].private_key.filename, 'client.key');
+  for (const args of [
+    ['bootstrap', '--ads-cert', 'client.pem'],
+    ['bootstrap', '--ads-server-name', 'ads.test'],
+    ['serve', '--ads-ca', 'root.pem', '-f', '-'],
+  ]) {
+    assert.equal(cli(...args).status, 1);
+  }
+});

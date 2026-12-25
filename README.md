@@ -71,7 +71,35 @@ try {
 }
 ```
 
-Use `parseManifests` for typed resources, `compile` for a snapshot, and `analyze` for validation including protobuf encoding. Each accepts YAML text or an array of objects. `MeshError.diagnostics` lists manifest problems. Set `namespace`, `clusterDomain`, and `labels` to describe the source workload. Each server publishes one workload view to its clients.
+Use `parseManifests` for typed resources, `compile` for a snapshot, and `analyze` for validation including protobuf encoding. Each accepts YAML text or an array of objects. `MeshError.diagnostics` lists manifest problems. Set `namespace`, `clusterDomain`, and `labels` to describe the source workload. The default server publishes one shared workload view.
+
+### Serve multiple workloads over mutual TLS
+
+Save the following map as `views.json`. Each key is the Envoy node ID. The server selects a view on the first message and keeps it for the stream. Each view inherits the server's compilation settings and can override its namespace, labels, cluster domain, bind address and gateway.
+
+```json
+{
+  "blue": { "namespace": "shop", "labels": { "track": "blue" }, "clientDnsName": "blue.shop.test" },
+  "green": { "namespace": "shop", "labels": { "track": "green" }, "clientDnsName": "green.shop.test" }
+}
+```
+
+Use a server certificate for `ads.shop.test` and a client certificate for `blue.shop.test`. The server reads its certificate, key and client CA locally. The bootstrap refers to files on the Envoy host.
+
+```sh
+node dist/cli.js serve -f examples/reviews.yaml --views views.json \
+  --ads-cert server.crt --ads-key server.key --ads-ca clients.pem
+```
+
+```sh
+node dist/cli.js bootstrap --delta --node-id blue --ads-server-name ads.shop.test \
+  --ads-ca servers.pem --ads-cert blue.crt --ads-key blue.key > /tmp/blue.json
+envoy -c /tmp/blue.json --concurrency 1
+```
+
+In the SDK, pass `views` and `adsTls: { cert, key, clientCa }` as server options with PEM buffers. For server-only TLS, supply `cert` and `key`. For mutual TLS, add `clientCa`. A node ID selects configuration. Set `clientDnsName` for each protected view to require an exact DNS subject alternative name in a verified client certificate. Use `bootstrap(port, { nodeId, adsTls: { caCertificates, serverName, clientCertificate, privateKey } })` with proxy-local paths.
+
+The server validates all views before publishing an update. Inspect `server.version` for the combined version and `server.viewVersions` for each node. Delta ADS tracks each outstanding response by nonce and retries rejected resources that still need delivery. Each subscription holds up to 64 unacknowledged responses and coalesces later changes until an acknowledgement frees space.
 
 ## Discover Kubernetes workloads
 
@@ -81,19 +109,43 @@ Use a local Kubernetes API proxy with list and watch access to the chosen namesp
 node dist/cli.js serve --kube-url http://127.0.0.1:8001 -n shop --gateway shop/public
 ```
 
-The default source watches Services, Pods, EndpointSlices and five Istio networking collections. Use `--core-only` with `-f` for local Istio policies and Kubernetes endpoints. The SDK's `watchKubernetes` accepts a custom fetch function for cluster authentication and a list of resource kinds. It reads paginated lists, follows each collection's resource version, and relists a collection when its watch expires. Call `await watcher.close()` during shutdown.
+Grant list and watch permissions for Services, Pods, EndpointSlices, ServiceEntries, WorkloadEntries, VirtualServices, Gateways, DestinationRules and AuthorizationPolicies (`security.istio.io/v1`). Use `--core-only` with `-f` for local Istio policies and Kubernetes endpoints. The SDK's `watchKubernetes` accepts a custom fetch function for cluster authentication and a list of resource kinds. It reads paginated lists, follows each collection's resource version, and relists a collection when its watch expires. Call `await watcher.close()` during shutdown.
+
+The initial list publishes immediately. Watch updates share a 20 ms batching window. Set `batchMs: 0` for immediate delivery. Changes to resource versions and managed fields alone advance the watch cursor silently. TCP ports on mixed-protocol Services stay available, and `analyze` lists skipped UDP and SCTP ports.
+
+Each update validates the input. Endpoint changes rebuild the affected services and reuse existing route and listener data. Structural changes such as a new routing policy trigger a full compile. Both paths reuse encoded resources with identical contents. Inspect `server.lastUpdate` for the compilation mode, services rebuilt and resources encoded across all views.
+
+## Authorize gateway traffic
+
+[The gateway example](examples/gateway/reviews.yaml) allows GET requests to the health and book paths. Run it with the default dynamic Envoy bootstrap from above.
+
+```sh
+node dist/cli.js serve -f examples/gateway/reviews.yaml --gateway default/edge
+```
+
+```sh
+curl -i -H 'Host: reviews.example.test' http://127.0.0.1:18090/health
+curl -i -H 'Host: reviews.example.test' http://127.0.0.1:18090/admin
+```
+
+Expect `200 ready` and `403` respectively. With backends on ports 18081 and 18082, requests to `/books` use the `x-reader` header for consistent hashing. [DestinationRule](https://istio.io/latest/docs/reference/config/networking/destination-rule/) also supports query parameter and source IP keys for HTTP routes.
+
+[AuthorizationPolicy](https://istio.io/latest/docs/reference/config/security/authorization-policy/) applies to gateway listeners. Selectors match the view's labels, falling back to the Gateway selector. Supply policies from the gateway namespace and any shared policies from `istio-system` in the input. DENY runs before ALLOW. An empty ALLOW policy establishes a default deny, while an empty rule matches every request. Set the annotation `istio.io/dry-run: "true"` to evaluate a policy through Envoy shadow rules.
+
+For identity rules, use a MUTUAL gateway and client certificates with SPIFFE URI subject alternative names. A certificate for `spiffe://cluster.local/ns/shop/sa/reader` matches the principal `cluster.local/ns/shop/sa/reader` and namespace `shop`. Scope HTTP DENY rules to HTTP ports on mixed gateways because Istio treats missing HTTP attributes as matches for TCP DENY.
 
 ## Compatibility
 
-The traffic model follows [Istio 1.32 networking](https://istio.io/latest/docs/reference/config/networking/virtual-service/) and [Envoy v3 discovery](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-docs/xds_protocol). The current scope is explicit listeners with a single mesh or gateway view.
+The traffic model follows [Istio 1.32 networking](https://istio.io/latest/docs/reference/config/networking/virtual-service/) and [Envoy v3 discovery](https://www.envoyproxy.io/docs/envoy/v1.40.2/api-docs/xds_protocol). Each workload view uses explicit mesh or gateway listeners.
 
 | Resource                       | Supported behavior                                                                                                                             |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Service and EndpointSlice      | DNS aliases, named ports, readiness, Pod labels, selector fallback                                                                             |
+| Service and EndpointSlice      | DNS aliases, TCP ports on mixed-protocol Services, readiness, Pod labels, selector fallback                                                    |
 | ServiceEntry and WorkloadEntry | STATIC and DNS resolution, workload selectors, endpoint weights and port overrides                                                             |
-| DestinationRule                | Label subsets, port settings, load balancing, connection limits, outlier detection and TLS                                                     |
+| DestinationRule                | Label subsets, port settings, load balancing, ring hash affinity, connection limits, outlier detection and TLS                                 |
 | VirtualService                 | Ordered HTTP matches, weights, rewrites, redirects, direct responses, request and response headers, retries, timeouts, mirrors and TCP routing |
 | Gateway                        | Explicit selection using `--gateway namespace/name`, host intersection, HTTP, HTTP/2, gRPC, TCP and file-based HTTPS or TLS termination        |
+| AuthorizationPolicy            | Gateway ALLOW and DENY, dry run, methods, paths, hosts, ports, request headers, SPIFFE principals and namespaces                               |
 
 Mesh mode binds one listener per service port. HTTP services can share a port using distinct domains. Give TCP services distinct ports. Short service names resolve relative to the policy namespace. A Gateway uses the selected resource's server list. Use one TLS configuration per listening port.
 
@@ -107,12 +159,13 @@ Keep the plaintext ADS management port on loopback or a trusted private transpor
 npm run lint
 npm test
 npm run check:package
+node scripts/benchmark-updates.mjs
 ENVOY_BIN=/path/to/envoy npm run coverage
 istioctl validate -f examples/reviews.yaml
 istioctl analyze --use-kube=false examples/reviews.yaml
 ```
 
-The local tests run envoy-typescript and a kubernetes-typescript API server. Setting `ENVOY_BIN` adds native Envoy HTTP, TCP and mutual TLS tests. The TLS test uses OpenSSL for temporary certificates. The package check installs a tarball into a fresh project, invokes the CLI, and compiles and runs a TypeScript consumer.
+The local benchmark measures median update time across 250 Services and 250 EndpointSlices. The local tests run envoy-typescript and a kubernetes-typescript API server. Setting `ENVOY_BIN` adds native Envoy HTTP, TCP and mutual TLS tests. The TLS test uses OpenSSL for temporary certificates. The package check installs a tarball into a fresh project, invokes the CLI, and compiles and runs a TypeScript consumer.
 
 To regenerate the reduced descriptor from an Envoy v1.40.2 source checkout, run `node scripts/generate-schema.mjs /path/to/envoy/api`. The checked-in descriptor supports ordinary builds.
 

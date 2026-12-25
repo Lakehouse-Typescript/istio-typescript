@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { check } from './registry.js';
 
@@ -9,6 +10,7 @@ const collections = {
   WorkloadEntry: ['apis/networking.istio.io/v1', 'workloadentries'],
   VirtualService: ['apis/networking.istio.io/v1', 'virtualservices'],
   Gateway: ['apis/networking.istio.io/v1', 'gateways'],
+  AuthorizationPolicy: ['apis/security.istio.io/v1', 'authorizationpolicies'],
   DestinationRule: ['apis/networking.istio.io/v1', 'destinationrules'],
 } as const;
 type Kind = keyof typeof collections;
@@ -18,6 +20,8 @@ export interface KubernetesOptions {
   kinds?: readonly Kind[];
   fetch?: typeof fetch;
   signal?: AbortSignal;
+  /** Maximum time to collect related watch events. Set zero for synchronous delivery. */
+  batchMs?: number;
   onError?: (error: unknown) => void;
 }
 interface Item {
@@ -34,6 +38,20 @@ interface State {
   revision: string;
 }
 
+function equivalent(a: Item | undefined, b: Item) {
+  if (!a) return false;
+  // API bookkeeping advances the watch cursor but has no effect on proxy resources.
+  function projection(item: Item) {
+    const { metadata, ...value } = item;
+    const {
+      resourceVersion: _revision,
+      managedFields: _managed,
+      ...metadataFields
+    } = metadata as Item['metadata'] & { managedFields?: unknown };
+    return { ...value, metadata: metadataFields };
+  }
+  return isDeepStrictEqual(projection(a), projection(b));
+}
 function normalize(kind: Kind, item: Item) {
   check(item?.metadata?.name, 'Missing ' + kind + ' metadata.name');
   const [group] = collections[kind];
@@ -66,6 +84,18 @@ export async function watchKubernetes(options: KubernetesOptions, apply: (items:
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
   const request = options.fetch ?? fetch;
+  const batchMs = options.batchMs ?? 20;
+  check(Number.isInteger(batchMs) && batchMs >= 0 && batchMs <= 60000, 'Invalid watch batchMs');
+  let timer: NodeJS.Timeout | undefined;
+  signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  function schedule() {
+    if (signal.aborted || timer) return;
+    if (!batchMs) return publish();
+    timer = setTimeout(() => {
+      timer = undefined;
+      publish();
+    }, batchMs);
+  }
   const namespace = options.namespace ?? 'default';
   check(/^[a-z0-9][-a-z0-9]*$/.test(namespace), 'Expected a namespace name');
   const kinds = options.kinds ?? (Object.keys(collections) as Kind[]);
@@ -108,8 +138,11 @@ export async function watchKubernetes(options: KubernetesOptions, apply: (items:
       if (!page.metadata.continue) break;
       url.searchParams.set('continue', page.metadata.continue);
     } while (true);
+    const changed =
+      items.size !== s.items.size || [...items].some(([name, item]) => !equivalent(s.items.get(name), item));
     s.items = items;
     s.revision = revision;
+    return changed;
   }
   async function watch(s: State) {
     const url = new URL(s.url);
@@ -136,9 +169,14 @@ export async function watchKubernetes(options: KubernetesOptions, apply: (items:
       );
       if (type !== 'BOOKMARK') {
         const item = normalize(s.kind, object);
-        if (type === 'DELETED') s.items.delete(item.metadata.name);
-        else s.items.set(item.metadata.name, item);
-        publish();
+        const name = item.metadata.name;
+        if (type === 'DELETED') {
+          if (s.items.delete(name)) schedule();
+        } else {
+          const changed = !equivalent(s.items.get(name), item);
+          s.items.set(name, item);
+          if (changed) schedule();
+        }
       }
       s.revision = object.metadata.resourceVersion;
     }
@@ -158,9 +196,12 @@ export async function watchKubernetes(options: KubernetesOptions, apply: (items:
     while (!signal.aborted) {
       try {
         if (expired) {
-          await list(s);
+          if (await list(s)) {
+            clearTimeout(timer);
+            timer = undefined;
+            publish();
+          }
           expired = false;
-          publish();
         }
         expired = (await watch(s)) === 'expired';
         backoff = 100;

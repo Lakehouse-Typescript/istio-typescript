@@ -22,6 +22,9 @@ for (const file of [
   'config/route/v3/route',
   'extensions/filters/network/http_connection_manager/v3/http_connection_manager',
   'extensions/filters/http/router/v3/router',
+  'extensions/filters/http/rbac/v3/rbac',
+  'extensions/filters/network/rbac/v3/rbac',
+  'extensions/rbac/principals/mtls_authenticated/v3/mtls_authenticated',
   'extensions/filters/network/tcp_proxy/v3/tcp_proxy',
 ]) {
   load('envoy/' + file + '.proto');
@@ -36,7 +39,7 @@ const fields = {
   Resource: 'name version resource',
   Node: 'id cluster',
   Cluster:
-    'name type connect_timeout lb_policy transport_socket load_assignment eds_cluster_config http2_protocol_options dns_lookup_family circuit_breakers outlier_detection',
+    'name type connect_timeout lb_policy ring_hash_lb_config transport_socket load_assignment eds_cluster_config http2_protocol_options dns_lookup_family circuit_breakers outlier_detection',
   CircuitBreakers: 'thresholds',
   Thresholds: 'max_connections max_pending_requests max_requests max_retries',
   OutlierDetection:
@@ -58,6 +61,18 @@ const fields = {
   Rds: 'config_source route_config_name',
   HttpFilter: 'name typed_config',
   Router: '',
+  RBAC: 'action policies',
+  Policy: 'permissions principals',
+  Permission: 'and_rules or_rules any header url_path destination_port not_rule',
+  Principal: 'and_ids or_ids any custom not_id',
+  TypedExtensionConfig: 'name typed_config',
+  Config: 'san_matcher',
+  PathMatcher: 'path',
+  HashPolicy: 'header query_parameter connection_properties',
+  Header: 'header_name',
+  QueryParameter: 'name',
+  ConnectionProperties: 'source_ip',
+  RingHashLbConfig: 'minimum_ring_size',
   TcpProxy: 'stat_prefix cluster weighted_clusters',
   RouteConfiguration: 'name virtual_hosts ignore_port_in_host_matching max_direct_response_body_size_bytes',
   VirtualHost: 'name domains routes',
@@ -66,12 +81,12 @@ const fields = {
   RouteMatch: 'prefix path safe_regex case_sensitive headers query_parameters',
   HeaderMatcher: 'name string_match present_match invert_match treat_missing_header_as_empty',
   QueryParameterMatcher: 'name string_match present_match',
-  StringMatcher: 'exact prefix safe_regex',
+  StringMatcher: 'exact prefix suffix safe_regex ignore_case',
   RegexMatcher: 'regex',
   HeaderValueOption: 'header append_action keep_empty_value',
   HeaderValue: 'key value',
   RouteAction:
-    'cluster weighted_clusters prefix_rewrite host_rewrite_literal timeout retry_policy request_mirror_policies regex_rewrite',
+    'cluster weighted_clusters prefix_rewrite host_rewrite_literal timeout retry_policy hash_policy request_mirror_policies regex_rewrite',
   RegexMatchAndSubstitute: 'pattern substitution',
   RetryPolicy: 'retry_on num_retries per_try_timeout retriable_status_codes',
   RequestMirrorPolicy: 'cluster runtime_fraction',
@@ -103,6 +118,11 @@ function extract(type) {
   const target = new pb.Type(type.name);
   parent.add(target);
   let select = fields[type.name];
+  if (type.fullName === '.envoy.extensions.filters.http.rbac.v3.RBAC') select = 'rules shadow_rules';
+  if (type.fullName === '.envoy.extensions.filters.network.rbac.v3.RBAC')
+    select = 'rules shadow_rules stat_prefix';
+  if (type.fullName.endsWith('.Permission.Set')) select = 'rules';
+  if (type.fullName.endsWith('.Principal.Set')) select = 'ids';
   if (type.fullName.startsWith('.google.')) select = Object.keys(type.fields).join(' ');
   if (type.fullName.includes('.tcp_proxy.') && type.name === 'WeightedCluster') select = 'clusters';
   if (type.fullName.includes('.tcp_proxy.') && type.name === 'ClusterWeight') select = 'name weight';
@@ -132,6 +152,9 @@ for (const name of [
   'config.route.v3.RouteConfiguration',
   'extensions.filters.network.http_connection_manager.v3.HttpConnectionManager',
   'extensions.filters.http.router.v3.Router',
+  'extensions.filters.http.rbac.v3.RBAC',
+  'extensions.filters.network.rbac.v3.RBAC',
+  'extensions.rbac.principals.mtls_authenticated.v3.Config',
   'extensions.filters.network.tcp_proxy.v3.TcpProxy',
 ]) {
   extract(root.lookupType('envoy.' + name));

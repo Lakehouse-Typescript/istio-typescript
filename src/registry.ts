@@ -54,53 +54,63 @@ function kubePorts(service: OfKind<'Service'>, resources: Resource[]): ServicePo
   const slices = of(resources, 'EndpointSlice').filter(
     (s) => s.metadata.namespace === namespace && s.metadata.labels['kubernetes.io/service-name'] === name,
   );
-  return service.spec.ports.map((p) => {
-    const hint = (p.appProtocol ?? p.name ?? '').split('-')[0].toUpperCase();
-    const protocol = ['HTTP', 'HTTP2', 'GRPC'].includes(hint)
-      ? hint
-      : hint === 'KUBERNETES.IO/H2C'
-        ? 'HTTP2'
-        : 'TCP';
-    const endpoints: Endpoint[] = [];
-    if (slices.length) {
-      for (const slice of slices) {
-        const port = slice.ports?.find((s) => (s.name ?? '') === (p.name ?? ''))?.port;
-        if (!port) continue;
-        for (const ep of slice.endpoints) {
-          if (ep.conditions?.ready === false) continue;
-          const ref = ep.targetRef;
-          const pod =
-            ref?.kind === 'Pod' && (ref.namespace ?? namespace) === namespace
-              ? podByName.get(ref.name)
-              : undefined;
-          for (const address of ep.addresses)
-            endpoints.push({ address, port, labels: pod?.metadata.labels ?? {}, weight: 1 });
+  return service.spec.ports
+    .filter((p) => !p.protocol || p.protocol === 'TCP')
+    .map((p) => {
+      const hint = (p.appProtocol ?? p.name ?? '').split('-')[0].toUpperCase();
+      const protocol = ['HTTP', 'HTTP2', 'GRPC'].includes(hint)
+        ? hint
+        : hint === 'KUBERNETES.IO/H2C'
+          ? 'HTTP2'
+          : 'TCP';
+      const endpoints: Endpoint[] = [];
+      if (slices.length) {
+        for (const slice of slices) {
+          const port = slice.ports?.find(
+            (s) => (s.name ?? '') === (p.name ?? '') && (!s.protocol || s.protocol === 'TCP'),
+          )?.port;
+          if (!port) continue;
+          for (const ep of slice.endpoints) {
+            if (ep.conditions?.ready === false) continue;
+            const ref = ep.targetRef;
+            const pod =
+              ref?.kind === 'Pod' && (ref.namespace ?? namespace) === namespace
+                ? podByName.get(ref.name)
+                : undefined;
+            for (const address of ep.addresses)
+              endpoints.push({ address, port, labels: pod?.metadata.labels ?? {}, weight: 1 });
+          }
+        }
+      } else if (service.spec.selector && Object.keys(service.spec.selector).length) {
+        for (const pod of pods) {
+          const status = pod.status;
+          if (
+            pod.metadata.deletionTimestamp ||
+            !matches(pod.metadata.labels, service.spec.selector) ||
+            !status?.podIP ||
+            (status.phase && status.phase !== 'Running') ||
+            status.conditions?.some((c) => c.type === 'Ready' && c.status !== 'True')
+          )
+            continue;
+          const target = p.targetPort ?? p.port;
+          const port =
+            typeof target === 'number'
+              ? target
+              : pod.spec.containers
+                  ?.flatMap((c) => c.ports ?? [])
+                  .find((c) => c.name === target && (!c.protocol || c.protocol === 'TCP'))?.containerPort;
+          if (port) endpoints.push({ address: status.podIP, port, labels: pod.metadata.labels, weight: 1 });
         }
       }
-    } else if (service.spec.selector && Object.keys(service.spec.selector).length) {
-      for (const pod of pods) {
-        const status = pod.status;
-        if (
-          pod.metadata.deletionTimestamp ||
-          !matches(pod.metadata.labels, service.spec.selector) ||
-          !status?.podIP ||
-          (status.phase && status.phase !== 'Running') ||
-          status.conditions?.some((c) => c.type === 'Ready' && c.status !== 'True')
-        )
-          continue;
-        const target = p.targetPort ?? p.port;
-        const port =
-          typeof target === 'number'
-            ? target
-            : pod.spec.containers?.flatMap((c) => c.ports ?? []).find((c) => c.name === target)
-                ?.containerPort;
-        if (port) endpoints.push({ address: status.podIP, port, labels: pod.metadata.labels, weight: 1 });
-      }
-    }
-    return { number: p.port, protocol, endpoints };
-  });
+      return { number: p.port, protocol, endpoints };
+    });
 }
-export function registry(resources: Resource[], namespace: string, domain: string) {
+export function registry(
+  resources: Resource[],
+  namespace: string,
+  domain: string,
+  only?: ReadonlySet<string>,
+) {
   const services = new Map<string, Service>();
   function add(service: Service) {
     check(!services.has(service.host), 'Duplicate service host ' + service.host);
@@ -111,13 +121,16 @@ export function registry(resources: Resource[], namespace: string, domain: strin
   for (const r of of(resources, 'Service')) {
     const { name, namespace: ns } = r.metadata;
     const host = fqdn(name, ns, domain);
+    if (only && !only.has(host)) continue;
     const aliases = [host, name + '.' + ns + '.svc', name + '.' + ns];
     if (ns === namespace) aliases.push(name);
     if (r.spec.clusterIP && isIP(r.spec.clusterIP)) aliases.push(r.spec.clusterIP);
-    add({ host, namespace: ns, aliases, dns: false, ports: kubePorts(r, resources) });
+    const ports = kubePorts(r, resources);
+    if (ports.length) add({ host, namespace: ns, aliases, dns: false, ports });
   }
   for (const r of of(resources, 'ServiceEntry')) {
     const { spec, metadata } = r;
+    if (only && !spec.hosts.some((host) => only.has(host))) continue;
     const dns = spec.resolution === 'DNS';
     const workloads = spec.workloadSelector
       ? of(resources, 'WorkloadEntry')
@@ -149,6 +162,7 @@ export function registry(resources: Resource[], namespace: string, domain: strin
   }
   for (const r of of(resources, 'DestinationRule')) {
     const host = fqdn(r.spec.host, r.metadata.namespace, domain);
+    if (only && !only.has(host)) continue;
     const service = services.get(host);
     check(service, key(r) + ': unknown service ' + host);
     check(!service.rule, host + ': multiple destination rules');
@@ -171,26 +185,38 @@ export function registry(resources: Resource[], namespace: string, domain: strin
   return services;
 }
 
-function policyFields(
-  base: TrafficPolicy | undefined,
-  subset: TrafficPolicy | undefined,
-  port: number,
-  host: string,
-  protocol: string,
-) {
+function policyFor(service: Service, port: number, subset?: string): TrafficPolicy {
   function effective(p?: TrafficPolicy) {
     return p?.portLevelSettings?.find((s) => s.port.number === port) ?? p;
   }
-  const p: TrafficPolicy = { ...effective(base), ...effective(subset) };
+  return {
+    ...effective(service.rule?.trafficPolicy),
+    ...effective(service.rule?.subsets?.find((s) => s.name === subset)?.trafficPolicy),
+  };
+}
+
+export function httpHash(service: Service, port: number, subset?: string) {
+  const lb = policyFor(service, port, subset).loadBalancer;
+  if (!lb || !('consistentHash' in lb)) return;
+  const hash = lb.consistentHash;
+  if (hash.httpHeaderName) return { header: { header_name: hash.httpHeaderName } };
+  if (hash.httpQueryParameterName) return { query_parameter: { name: hash.httpQueryParameterName } };
+  return { connection_properties: { source_ip: true } };
+}
+function policyFields(p: TrafficPolicy, host: string, protocol: string) {
   const { tcp, http } = p.connectionPool ?? {};
   const outlier = p.outlierDetection;
-  const lb = p.loadBalancer?.simple;
+  const lb = p.loadBalancer && 'simple' in p.loadBalancer ? p.loadBalancer.simple : undefined;
+  const hash =
+    p.loadBalancer && 'consistentHash' in p.loadBalancer ? p.loadBalancer.consistentHash : undefined;
+  check(!hash || protocol !== 'TCP', host + ': consistent hashing requires an HTTP service port');
   const timeout = tcp?.connectTimeout ?? '10s';
   check(milliseconds(timeout) > 0, 'connectTimeout must be positive');
   return {
     ...upstreamSocket(p.tls, host, protocol),
     connect_timeout: seconds(timeout),
-    lb_policy: !lb || lb === 'LEAST_CONN' ? 'LEAST_REQUEST' : lb,
+    lb_policy: hash ? 'RING_HASH' : !lb || lb === 'LEAST_CONN' ? 'LEAST_REQUEST' : lb,
+    ...(hash && { ring_hash_lb_config: { minimum_ring_size: hash.ringHash?.minimumRingSize ?? 1024 } }),
     ...(p.connectionPool && {
       circuit_breakers: {
         thresholds: [
@@ -214,7 +240,7 @@ function policyFields(
     }),
   };
 }
-export function clustersFor(services: Map<string, Service>) {
+export function clustersFor(services: Map<string, Service>, endpointsOnly = false) {
   const clusters = [],
     endpoints = [];
   for (const service of services.values()) {
@@ -233,15 +259,10 @@ export function clustersFor(services: Map<string, Service>) {
         );
         const assignment = { cluster_name: name, endpoints: lb_endpoints.length ? [{ lb_endpoints }] : [] };
         if (!service.dns) endpoints.push(assignment);
+        if (endpointsOnly && !service.dns) continue;
         clusters.push({
           name,
-          ...policyFields(
-            service.rule?.trafficPolicy,
-            subset?.trafficPolicy,
-            port.number,
-            service.host,
-            port.protocol,
-          ),
+          ...policyFields(policyFor(service, port.number, subset?.name), service.host, port.protocol),
           ...(['GRPC', 'HTTP2'].includes(port.protocol) && { http2_protocol_options: {} }),
           ...(service.dns
             ? { type: 'STRICT_DNS', load_assignment: assignment, dns_lookup_family: 'AUTO' }

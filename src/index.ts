@@ -16,3 +16,5 @@ export {
   type ServerOptions,
 } from './discovery.js';
 export { watchKubernetes, type KubernetesOptions } from './kubernetes.js';
+export type { UpdateStats } from './incremental.js';
+export type { WorkloadView, AdsClientTls, AdsServerTls } from './views.js';

@@ -115,7 +115,7 @@ function retryPolicy(r: NonNullable<HttpRoute['retries']>) {
     ...(r.perTryTimeout && { per_try_timeout: seconds(r.perTryTimeout) }),
   };
 }
-export function httpRoute(r: HttpRoute, m: Match, resolve: Resolve): Fields {
+export function httpRoute(r: HttpRoute, m: Match, resolve: Resolve, hash?: Fields): Fields {
   const base = {
     name: [r.name, m.name].filter(Boolean).join('.'),
     match: routeMatch(m),
@@ -160,6 +160,7 @@ export function httpRoute(r: HttpRoute, m: Match, resolve: Resolve): Fields {
     ...base,
     route: {
       ...forward(r.route!, resolve),
+      ...(hash && { hash_policy: [hash] }),
       timeout: seconds(r.timeout ?? '0s'),
       ...(retry && { retry_policy: retry }),
       ...(rewrite?.uri && { prefix_rewrite: rewrite.uri }),

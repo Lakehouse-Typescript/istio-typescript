@@ -36,7 +36,7 @@
     "check:package": "npm run build && node scripts/check-package.mjs"
   },
   "dependencies": {
-    "@grpc/grpc-js": ">=1.12.0",
+    "@grpc/grpc-js": ">=1.14.0",
     "protobufjs": ">=8.8.1",
     "re2js": ">=2.10.0",
     "yaml": ">=2.8.0",

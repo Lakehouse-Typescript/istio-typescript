@@ -166,10 +166,24 @@ const downstreamTls = z.discriminatedUnion('mode', [
   z.strictObject({ mode: z.literal('MUTUAL'), ...certificate, ...peer, caCertificates: filename }),
 ]);
 export type DownstreamTls = z.infer<typeof downstreamTls>;
+const consistentHash = z
+  .strictObject({
+    httpHeaderName: headerName.optional(),
+    httpQueryParameterName: text.optional(),
+    useSourceIp: z.literal(true).optional(),
+    ringHash: z.strictObject({ minimumRingSize: z.int().min(1).max(8388608).optional() }).optional(),
+  })
+  .refine(
+    (h) => [h.httpHeaderName, h.httpQueryParameterName, h.useSourceIp].filter(Boolean).length === 1,
+    'Choose exactly one consistent hash key',
+  );
 const policy = z.strictObject({
   tls: upstreamTls.optional(),
   loadBalancer: z
-    .strictObject({ simple: z.enum(['ROUND_ROBIN', 'LEAST_CONN', 'LEAST_REQUEST', 'RANDOM']) })
+    .union([
+      z.strictObject({ simple: z.enum(['ROUND_ROBIN', 'LEAST_CONN', 'LEAST_REQUEST', 'RANDOM']) }),
+      z.strictObject({ consistentHash }),
+    ])
     .optional(),
   connectionPool: z
     .strictObject({
@@ -225,8 +239,66 @@ const istio = z.object({
   ]),
   metadata: meta,
 });
+const transport = z.enum(['TCP', 'UDP', 'SCTP']).optional();
 const core = z.object({ apiVersion: z.literal('v1'), metadata: meta });
+const authPattern = text.refine(
+  (s) => /^(?:\*[^*]*|[^*]+\*?)$/.test(s) && !/[{}]/.test(s),
+  'Expected an exact, prefix, suffix or presence match',
+);
+const patterns = z.array(authPattern).nonempty().optional();
+const portList = z
+  .array(text.regex(/^\d+$/).refine((v) => port.safeParse(Number(v)).success))
+  .nonempty()
+  .optional();
+const authOperation = z.strictObject({
+  methods: patterns,
+  notMethods: patterns,
+  hosts: patterns,
+  notHosts: patterns,
+  paths: patterns,
+  notPaths: patterns,
+  ports: portList,
+  notPorts: portList,
+});
+const principal = text.refine(
+  (s) => s === '*' || /^[^/*:]+\/ns\/[^/*]+\/sa\/[^/*]+$/.test(s),
+  'Expected trust-domain/ns/namespace/sa/name or *',
+);
+const authSource = z.strictObject({
+  principals: z.array(principal).nonempty().optional(),
+  notPrincipals: z.array(principal).nonempty().optional(),
+  namespaces: z.array(label).nonempty().optional(),
+  notNamespaces: z.array(label).nonempty().optional(),
+});
+const authRule = z.strictObject({
+  from: z.array(z.strictObject({ source: authSource })).optional(),
+  to: z.array(z.strictObject({ operation: authOperation })).optional(),
+  when: z
+    .array(
+      z
+        .strictObject({
+          key: text.regex(/^request\.headers\[[a-zA-Z0-9_-]+\]$/),
+          values: patterns,
+          notValues: patterns,
+        })
+        .refine((c) => !!(c.values || c.notValues), 'Supply values or notValues'),
+    )
+    .optional(),
+});
+export type AuthorizationRule = z.infer<typeof authRule>;
 const resource = z.discriminatedUnion('kind', [
+  z.object({
+    kind: z.literal('AuthorizationPolicy'),
+    apiVersion: z.enum(['security.istio.io/v1', 'security.istio.io/v1beta1']),
+    metadata: meta.extend({
+      annotations: z.object({ 'istio.io/dry-run': z.enum(['true', 'false']).optional() }).optional(),
+    }),
+    spec: z.strictObject({
+      selector: z.strictObject({ matchLabels: labels }).optional(),
+      action: z.enum(['DENY', 'ALLOW']).default('ALLOW'),
+      rules: z.array(authRule).optional(),
+    }),
+  }),
   istio.extend({
     kind: z.literal('ServiceEntry'),
     spec: z
@@ -321,7 +393,7 @@ const resource = z.discriminatedUnion('kind', [
             name: text.optional(),
             port,
             targetPort: z.union([port, text]).optional(),
-            protocol: z.literal('TCP').optional(),
+            protocol: transport,
             appProtocol: text.optional(),
           }),
         )
@@ -339,6 +411,7 @@ const resource = z.discriminatedUnion('kind', [
                 z.object({
                   name: text.optional(),
                   containerPort: port,
+                  protocol: transport,
                 }),
               )
               .optional(),
@@ -365,7 +438,7 @@ const resource = z.discriminatedUnion('kind', [
           z.object({
             name: z.string().nullish(),
             port: port.nullish(),
-            protocol: z.literal('TCP').optional(),
+            protocol: transport,
           }),
         )
         .optional(),

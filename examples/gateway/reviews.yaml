@@ -1,0 +1,70 @@
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata:
+  name: edge
+spec:
+  selector:
+    app: reviews-gateway
+  servers:
+    - port: {number: 18090, name: http, protocol: HTTP}
+      hosts: [reviews.example.test]
+---
+apiVersion: security.istio.io/v1
+kind: AuthorizationPolicy
+metadata:
+  name: readers
+spec:
+  selector:
+    matchLabels:
+      app: reviews-gateway
+  action: ALLOW
+  rules:
+    - to:
+        - operation:
+            methods: [GET]
+            paths: [/health, /books, /books/*]
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: books
+spec:
+  hosts: [reviews.example.test]
+  gateways: [edge]
+  http:
+    - match:
+        - uri: {exact: /health}
+      directResponse:
+        status: 200
+        body: {string: ready}
+    - route:
+        - destination: {host: reviews.example.test}
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: session-affinity
+spec:
+  host: reviews.example.test
+  trafficPolicy:
+    loadBalancer:
+      consistentHash:
+        httpHeaderName: x-reader
+---
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: reviews
+spec:
+  hosts: [reviews.example.test]
+  location: MESH_INTERNAL
+  resolution: STATIC
+  ports:
+    - name: http
+      number: 18080
+      protocol: HTTP
+  endpoints:
+    - address: 127.0.0.1
+      ports: {http: 18081}
+    - address: 127.0.0.1
+      ports: {http: 18082}

@@ -20,6 +20,12 @@ const usage = `Usage: istio-typescript <command> [options]
   --host IP              ADS address (127.0.0.1)
   --port NUMBER          ADS port (15010, or 0 for an allocated server port)
   --delta                Generate a Delta ADS bootstrap
+  --views PATH           JSON map from node IDs to workload options (serve)
+  --node-id ID           Workload identity in the bootstrap
+  --ads-cert PATH        Management server or bootstrap client certificate
+  --ads-key PATH         Matching private key
+  --ads-ca PATH          Client CA on serve or trusted server CA on bootstrap
+  --ads-server-name DNS  Expected server identity for the TLS bootstrap
   --watch                Reload file changes while serving
   --verbose              Print stream events
   --core-only            Watch Services, Pods and EndpointSlices with local policies`;
@@ -57,6 +63,12 @@ async function main() {
       port: { type: 'string' },
       watch: { type: 'boolean' },
       delta: { type: 'boolean' },
+      views: { type: 'string' },
+      'node-id': { type: 'string' },
+      'ads-cert': { type: 'string' },
+      'ads-key': { type: 'string' },
+      'ads-ca': { type: 'string' },
+      'ads-server-name': { type: 'string' },
       verbose: { type: 'boolean' },
       'kube-url': { type: 'string' },
       'core-only': { type: 'boolean' },
@@ -74,6 +86,18 @@ async function main() {
   if (v.watch && (!files.length || files.includes('-'))) throw Error('--watch requires a file or directory');
   if (v.delta && cmd !== 'bootstrap') throw Error('Use --delta with bootstrap');
   if (cmd !== 'bootstrap' && !files.length && !kube) throw Error('Supply -f PATH or --kube-url');
+  const cert = v['ads-cert'],
+    key = v['ads-key'],
+    ca = v['ads-ca'],
+    serverName = v['ads-server-name'];
+  if (v.views && cmd !== 'serve') throw Error('Use --views with serve');
+  if ((v['node-id'] || serverName) && cmd !== 'bootstrap')
+    throw Error('Use --node-id and --ads-server-name with bootstrap');
+  if ((cert || key || ca) && !['serve', 'bootstrap'].includes(cmd))
+    throw Error('ADS TLS applies to serve and bootstrap');
+  if (!!cert !== !!key) throw Error('Supply --ads-cert and --ads-key together');
+  if (cmd === 'serve' && ca && !cert) throw Error('ADS client verification requires a server certificate');
+  if (cmd === 'bootstrap' && (cert || serverName) && !ca) throw Error('TLS bootstrap requires --ads-ca');
   const options = { gateway: v.gateway, namespace: v.namespace, bind: v.bind };
   const port = Number(v.port ?? 15010);
   let local = read(files);
@@ -84,6 +108,8 @@ async function main() {
       bootstrap(port, {
         host: v.host,
         delta: v.delta,
+        nodeId: v['node-id'],
+        adsTls: ca ? { caCertificates: ca, serverName, clientCertificate: cert, privateKey: key } : undefined,
         staticListeners: files.length ? compile(local, options).listeners : undefined,
       }),
     );
@@ -116,6 +142,11 @@ async function main() {
       ...options,
       port,
       host: v.host,
+      views: v.views ? JSON.parse(readFileSync(v.views, 'utf8')) : undefined,
+      adsTls:
+        cert && key
+          ? { cert: readFileSync(cert), key: readFileSync(key), clientCa: ca ? readFileSync(ca) : undefined }
+          : undefined,
       onEvent: (event) => {
         if (v.verbose || event.kind === 'nack') console.error(JSON.stringify(event));
       },

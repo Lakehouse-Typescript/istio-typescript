@@ -4,7 +4,17 @@ import * as grpc from '@grpc/grpc-js';
 import pb from 'protobufjs';
 import json from 'protobufjs/ext/protojson.js';
 import schema from './envoy.json' with { type: 'json' };
-import { compile, type Snapshot, type CompileOptions } from './compiler.js';
+import { isDeepStrictEqual } from 'node:util';
+import { reconcile, type Compilation } from './incremental.js';
+import { compile, sortedResources, type Snapshot, type CompileOptions } from './compiler.js';
+import { upstreamSocket } from './tls.js';
+import {
+  viewOptions,
+  verifyClient,
+  type WorkloadView,
+  type AdsClientTls,
+  type AdsServerTls,
+} from './views.js';
 import { ads, check, socket } from './registry.js';
 
 const root = pb.Root.fromJSON(schema).resolveAll();
@@ -48,13 +58,30 @@ interface Entry {
   version: string;
   resource: { type_url: string; value: Buffer };
 }
-function encode(snapshot: Snapshot) {
+interface Encoded {
+  groups: Map<string, Entry[]>;
+  version: string;
+  snapshot: Snapshot;
+  resourcesEncoded: number;
+}
+function encode(snapshot: Snapshot, previous?: Encoded): Encoded {
+  if (snapshot === previous?.snapshot) return { ...previous, resourcesEncoded: 0 };
+  let resourcesEncoded = 0;
   const groups = new Map<string, Entry[]>();
   for (const key of Object.keys(typeUrls) as (keyof typeof typeUrls)[]) {
     const type_url = typeUrls[key],
       type = root.lookupType(type_url.split('/')[1]);
+    const old = previous?.groups.get(type_url);
+    if (old && previous?.snapshot[key] === snapshot[key]) {
+      groups.set(type_url, old);
+      continue;
+    }
+    const byName = new Map(old?.map((e, i) => [e.name, { entry: e, item: previous!.snapshot[key][i] }]));
     const entries = snapshot[key].map((item) => {
       const name = String(item.name ?? item.cluster_name);
+      const cached = byName.get(name);
+      if (cached && isDeepStrictEqual(cached.item, item)) return cached.entry;
+      resourcesEncoded++;
       const value = Buffer.from(type.encode(json.fromJson(type, item)).finish());
       return { name, version: hash(value), resource: { type_url, value } };
     });
@@ -62,8 +89,23 @@ function encode(snapshot: Snapshot) {
   }
   return {
     groups,
+    snapshot,
+    resourcesEncoded,
     version: hash(JSON.stringify([...groups].map(([url, entries]) => [url, entries.map((e) => e.version)]))),
   };
+}
+interface View extends Encoded {
+  compilation: Compilation;
+}
+function prepare(
+  resources: ReturnType<typeof sortedResources>,
+  options: CompileOptions,
+  previous?: View,
+): View {
+  const compilation = reconcile(resources, options, previous?.compilation);
+  const encoded = encode(compilation.snapshot, previous);
+  compilation.stats.resourcesEncoded = encoded.resourcesEncoded;
+  return { ...encoded, compilation };
 }
 export function analyze(input: string | readonly unknown[], options?: CompileOptions) {
   const snapshot = compile(input, options);
@@ -80,11 +122,37 @@ export function analyze(input: string | readonly unknown[], options?: CompileOpt
 
 export function bootstrap(
   port = 15010,
-  options: { host?: string; nodeId?: string; delta?: boolean; staticListeners?: Snapshot['listeners'] } = {},
+  options: {
+    host?: string;
+    adsTls?: AdsClientTls;
+    nodeId?: string;
+    delta?: boolean;
+    staticListeners?: Snapshot['listeners'];
+  } = {},
 ) {
   const host = options.host ?? '127.0.0.1';
   check(Number.isInteger(port) && port > 0 && port <= 65535, 'Invalid ADS port');
   check(isIP(host), 'ADS host must be an IP address');
+  const tls = options.adsTls;
+  check(!tls || !!tls.caCertificates, 'ADS TLS requires caCertificates');
+  check(
+    !tls || !!tls.clientCertificate === !!tls.privateKey,
+    'Provide both ADS client certificate and private key',
+  );
+  const transport = tls
+    ? upstreamSocket(
+        tls.clientCertificate
+          ? {
+              mode: 'MUTUAL',
+              caCertificates: tls.caCertificates,
+              clientCertificate: tls.clientCertificate,
+              privateKey: tls.privateKey!,
+            }
+          : { mode: 'SIMPLE', caCertificates: tls.caCertificates },
+        tls.serverName ?? host,
+        'GRPC',
+      )
+    : {};
   return {
     node: {
       id: options.nodeId ?? 'sidecar~127.0.0.1~local.default~default.svc.cluster.local',
@@ -95,6 +163,7 @@ export function bootstrap(
       clusters: [
         {
           name: 'xds-grpc',
+          ...transport,
           type: 'STATIC',
           connect_timeout: '5s',
           http2_protocol_options: {},
@@ -126,6 +195,8 @@ export interface DiscoveryEvent {
   error?: string;
 }
 export interface ServerOptions extends CompileOptions {
+  views?: Record<string, WorkloadView>;
+  adsTls?: AdsServerTls;
   host?: string;
   port?: number;
   onEvent?: (event: DiscoveryEvent) => void;
@@ -137,7 +208,10 @@ interface Subscription {
   nonce: string;
   version: string;
   known: Map<string, string>;
-  before: Map<string, string>;
+  // Only the most recent write to a name can invalidate the speculative client state.
+  owner: Map<string, string>;
+  inflight: Map<string, { version: string; names: string[] }>;
+  deferred: boolean;
   sent: boolean;
 }
 type Stream = grpc.ServerDuplexStream<Request, Response>;
@@ -145,7 +219,26 @@ export async function startControlPlane(input: string | readonly unknown[], opti
   const { host = '127.0.0.1', port = 15010, onEvent } = options;
   check(isIP(host), 'ADS host must be an IP address');
   check(Number.isInteger(port) && port >= 0 && port <= 65535, 'Invalid ADS port');
-  let current = encode(compile(input, options)),
+  const configs = viewOptions(options);
+  const named = options.views !== undefined;
+  const tls = options.adsTls;
+  const credentials = tls
+    ? grpc.ServerCredentials.createSsl(
+        tls.clientCa ?? null,
+        [{ cert_chain: tls.cert, private_key: tls.key }],
+        !!tls.clientCa,
+      )
+    : grpc.ServerCredentials.createInsecure();
+  function buildViews(source: string | readonly unknown[], previous?: Map<string, View>) {
+    const resources = sortedResources(source);
+    const views = new Map<string, View>();
+    for (const [name, config] of configs) views.set(name, prepare(resources, config, previous?.get(name)));
+    const version = named
+      ? hash(JSON.stringify([...views].map(([id, v]) => [id, v.version])))
+      : views.get('')!.version;
+    return { views, version };
+  }
+  let state = buildViews(input),
     closed = false;
   const server = new grpc.Server();
   const clients = new Set<() => void>();
@@ -155,13 +248,25 @@ export async function startControlPlane(input: string | readonly unknown[], opti
       nodeId = '',
       paused = false;
     const pending = new Set<string>();
+    let selected: string | undefined,
+      ended = false;
+    function reject(code: grpc.status, details: string) {
+      ended = true;
+      call.emit('error', { code, details });
+    }
     function push(url: string, force = false) {
       const sub = subscriptions.get(url);
-      if (!sub || call.cancelled) return;
+      if (!sub || call.cancelled || ended || selected === undefined) return;
+      const current = state.views.get(selected)!;
       if (paused) {
         pending.add(url);
         return;
       }
+      if (delta && sub.inflight.size >= 64) {
+        sub.deferred = true;
+        return;
+      }
+      sub.deferred = false;
       const entries = current.groups.get(url)!.filter((e) => sub.wildcard || sub.names.has(e.name));
       const next = new Map(entries.map((e) => [e.name, e.version]));
       const changed = entries.filter((e) => sub.known.get(e.name) !== e.version);
@@ -171,7 +276,11 @@ export async function startControlPlane(input: string | readonly unknown[], opti
       sub.nonce = String(++sequence);
       sub.version = current.version;
       sub.sent = true;
-      sub.before = sub.known;
+      if (delta) {
+        const names = [...changed.map((e) => e.name), ...removed];
+        sub.inflight.set(sub.nonce, { version: sub.version, names });
+        for (const name of names) sub.owner.set(name, sub.nonce);
+      }
       sub.known = next;
       const common = { type_url: url, nonce: sub.nonce };
       paused = !call.write(
@@ -180,6 +289,16 @@ export async function startControlPlane(input: string | readonly unknown[], opti
           : { ...common, version_info: sub.version, resources: entries.map((e) => e.resource) },
       );
       onEvent?.({ nodeId, typeUrl: url, kind: 'sent', nonce: sub.nonce, version: sub.version });
+      // Envoy warms a replaced EDS cluster with a fresh assignment, even when its
+      // endpoint bytes and its existing subscription are both unchanged.
+      if (url === typeUrls.clusters && changed.length) {
+        const eds = subscriptions.get(typeUrls.endpoints);
+        if (eds) {
+          const assigned = new Set(current.groups.get(typeUrls.endpoints)!.map((e) => e.name));
+          for (const entry of changed) if (assigned.has(entry.name)) eds.known.delete(entry.name);
+          push(typeUrls.endpoints);
+        }
+      }
     }
     call.on('drain', () => {
       paused = false;
@@ -189,7 +308,7 @@ export async function startControlPlane(input: string | readonly unknown[], opti
       }
     });
     const publish = () => {
-      for (const url of current.groups.keys()) push(url);
+      if (selected !== undefined) for (const url of state.views.get(selected)!.groups.keys()) push(url);
     };
     clients.add(publish);
     const cleanup = () => clients.delete(publish);
@@ -202,39 +321,74 @@ export async function startControlPlane(input: string | readonly unknown[], opti
         call.end();
       });
     call.on('data', (req: Request) => {
-      nodeId = req.node?.id || nodeId;
+      if (ended) return;
+      if (selected === undefined) {
+        nodeId = req.node?.id ?? '';
+        const id = named ? nodeId : '';
+        const config = configs.get(id);
+        if (
+          !config ||
+          (config.clientDnsName &&
+            !verifyClient(config.clientDnsName, call.getAuthContext().sslPeerCertificate?.raw))
+        )
+          return reject(grpc.status.PERMISSION_DENIED, 'No authorized workload view for this node');
+        selected = id;
+      } else if (req.node?.id && req.node.id !== nodeId) {
+        return reject(grpc.status.INVALID_ARGUMENT, 'Node identity changed within an ADS stream');
+      }
+      const current = state.views.get(selected)!;
       const url = req.type_url;
       if (!current.groups.has(url)) {
-        call.emit('error', { code: grpc.status.INVALID_ARGUMENT, details: 'Unknown resource type ' + url });
-        return;
+        return reject(grpc.status.INVALID_ARGUMENT, 'Unknown resource type ' + url);
       }
       const previous = subscriptions.get(url);
       const sub: Subscription = previous ?? {
         names: new Set(),
         requested: new Set(),
-        before: new Map(),
+        owner: new Map(),
+        inflight: new Map(),
+        deferred: false,
         wildcard: false,
         nonce: '',
         version: '',
         sent: false,
         known: new Map(Object.entries(req.initial_resource_versions ?? {})),
       };
-      if (req.response_nonce && req.response_nonce === sub.nonce) {
-        // A Delta NACK leaves the client at its previous set of resource versions.
-        if (delta && req.error_detail) sub.known = new Map(sub.before);
+      const nonce = req.response_nonce;
+      const response = delta
+        ? sub.inflight.get(nonce)
+        : nonce && nonce === sub.nonce
+          ? { version: sub.version, names: [] }
+          : undefined;
+      let repair = false;
+      if (response) {
+        sub.inflight.delete(nonce);
+        for (const name of response.names) {
+          if (sub.owner.get(name) !== nonce) continue;
+          sub.owner.delete(name);
+          if (req.error_detail) {
+            // Retry both additions and tombstones. A NACK can represent partial acceptance.
+            sub.known.delete(name);
+            sub.requested.add(name);
+            repair ||= response.version !== current.version;
+          }
+        }
         onEvent?.({
           nodeId,
           typeUrl: url,
           kind: req.error_detail ? 'nack' : 'ack',
-          nonce: sub.nonce,
-          version: sub.version,
+          nonce,
+          version: response.version,
           ...(req.error_detail && { error: req.error_detail.message }),
         });
-      } else if (req.response_nonce && !delta) return;
+      } else if (nonce && !delta) return;
       if (delta) {
         const add = req.resource_names_subscribe,
           remove = req.resource_names_unsubscribe;
-        if (previous && !add.length && !remove.length) return;
+        if (previous && !add.length && !remove.length) {
+          if (repair || sub.deferred) push(url);
+          return;
+        }
         if (!previous && !add.length && !remove.length) sub.wildcard = true;
         for (const name of add) {
           if (name === '*') sub.wildcard = true;
@@ -248,13 +402,17 @@ export async function startControlPlane(input: string | readonly unknown[], opti
           if (name === '*') sub.wildcard = false;
           else {
             sub.names.delete(name);
+            sub.owner.delete(name);
             sub.known.delete(name);
             if (sub.wildcard) sub.requested.add(name);
             else sub.requested.delete(name);
           }
         }
-        for (const name of sub.known.keys())
-          if (!sub.wildcard && !sub.names.has(name)) sub.known.delete(name);
+        if (!sub.wildcard) {
+          for (const map of [sub.known, sub.owner, sub.requested]) {
+            for (const name of map.keys()) if (!sub.names.has(name)) map.delete(name);
+          }
+        }
       } else {
         const names = new Set(req.resource_names);
         if (previous && names.size === sub.names.size && [...names].every((n) => sub.names.has(n))) return;
@@ -271,14 +429,26 @@ export async function startControlPlane(input: string | readonly unknown[], opti
   });
   const address = (isIP(host) === 6 ? '[' + host + ']' : host) + ':' + port;
   const boundPort = await new Promise<number>((resolve, reject) =>
-    server.bindAsync(address, grpc.ServerCredentials.createInsecure(), (err, p) =>
-      err ? reject(err) : resolve(p),
-    ),
+    server.bindAsync(address, credentials, (err, p) => (err ? reject(err) : resolve(p))),
   );
   return {
     port: boundPort,
     get version() {
-      return current.version;
+      return state.version;
+    },
+    get viewVersions() {
+      return Object.fromEntries([...state.views].map(([id, v]) => [id, v.version]));
+    },
+    get lastUpdate() {
+      const stats = [...state.views.values()].map((v) => v.compilation.stats);
+      return {
+        mode:
+          stats.find((s) => s.mode === 'full')?.mode ??
+          stats.find((s) => s.mode === 'endpoints')?.mode ??
+          'unchanged',
+        servicesRebuilt: stats.reduce((n, s) => n + s.servicesRebuilt, 0),
+        resourcesEncoded: stats.reduce((n, s) => n + s.resourcesEncoded, 0),
+      };
     },
     get connections() {
       return clients.size;
@@ -286,12 +456,13 @@ export async function startControlPlane(input: string | readonly unknown[], opti
     update(next: string | readonly unknown[]) {
       check(!closed, 'Control plane is closed');
       // Validate and serialize the entire candidate before any stream can see it.
-      const candidate = encode(compile(next, options));
-      if (candidate.version !== current.version) {
-        current = candidate;
+      const candidate = buildViews(next, state.views);
+      const changed = candidate.version !== state.version;
+      state = candidate;
+      if (changed) {
         for (const publish of clients) publish();
       }
-      return current.version;
+      return state.version;
     },
     close() {
       if (!closed) {
