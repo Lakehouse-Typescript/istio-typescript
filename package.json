@@ -1,0 +1,51 @@
+{
+  "name": "istio-typescript",
+  "version": "0.1.0",
+  "description": "Compile Istio traffic policies and serve Envoy v3 discovery from TypeScript.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "istio-typescript": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "examples",
+    "README.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build",
+    "start": "node dist/cli.js",
+    "demo": "npm run build && node examples/demo.mjs",
+    "lint": "npm run typecheck && prettier --check \"src/*.ts\" \"test/*.mjs\" \"scripts/*.mjs\" \"examples/*.mjs\"",
+    "coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-include=\"dist/**/*.js\" test/*.test.mjs",
+    "check:package": "npm run build && node scripts/check-package.mjs"
+  },
+  "dependencies": {
+    "@grpc/grpc-js": ">=1.12.0",
+    "protobufjs": ">=8.8.1",
+    "re2js": ">=2.10.0",
+    "yaml": ">=2.8.0",
+    "zod": ">=4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": ">=22.0.0",
+    "envoy-typescript": ">=0.1.0",
+    "kubernetes-typescript": ">=0.3.0",
+    "prettier": ">=3.0.0",
+    "typescript": ">=5.9.0"
+  }
+}

@@ -1,0 +1,164 @@
+#!/usr/bin/env node
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
+import { analyze, bootstrap, compile, parseManifests, startControlPlane, watchKubernetes } from './index.js';
+
+const usage = `Usage: istio-typescript <command> [options]
+
+  analyze -f PATH        Validate references and print resource counts
+  compile -f PATH        Print the Envoy v3 resource snapshot
+  bootstrap              Print a dynamic Envoy bootstrap
+  bootstrap -f PATH      Embed static listeners for envoy-typescript
+  serve -f PATH          Serve SotW and Delta ADS
+  serve --kube-url URL   Watch Kubernetes and Istio resources in a namespace
+
+  -f, --file PATH        YAML or JSON file, directory, or - for stdin (repeatable)
+  -n, --namespace NAME   Proxy and Kubernetes namespace (default)
+  --gateway NS/NAME      Select an Istio Gateway (default mesh)
+  --bind IP              Listener address (127.0.0.1)
+  --host IP              ADS address (127.0.0.1)
+  --port NUMBER          ADS port (15010, or 0 for an allocated server port)
+  --delta                Generate a Delta ADS bootstrap
+  --watch                Reload file changes while serving
+  --verbose              Print stream events
+  --core-only            Watch Services, Pods and EndpointSlices with local policies`;
+
+function read(files: string[]) {
+  const paths = files.flatMap((file) =>
+    file !== '-' && statSync(file).isDirectory()
+      ? readdirSync(file)
+          .filter((name) => /\.(ya?ml|json)$/i.test(name))
+          .sort()
+          .map((name) => join(file, name))
+      : [file],
+  );
+  const resources = paths.flatMap((path) => {
+    try {
+      return parseManifests(readFileSync(path === '-' ? 0 : path, 'utf8'));
+    } catch (err) {
+      throw Error(path + ': ' + (err as Error).message);
+    }
+  });
+  if (files.length && !resources.length) throw Error('Expected a nonempty manifest set');
+  return resources;
+}
+const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+const report = (error: unknown) => console.error(error instanceof Error ? error.message : String(error));
+async function main() {
+  const { values: v, positionals } = parseArgs({
+    allowPositionals: true,
+    options: {
+      file: { type: 'string', short: 'f', multiple: true },
+      namespace: { type: 'string', short: 'n' },
+      gateway: { type: 'string' },
+      bind: { type: 'string' },
+      host: { type: 'string' },
+      port: { type: 'string' },
+      watch: { type: 'boolean' },
+      delta: { type: 'boolean' },
+      verbose: { type: 'boolean' },
+      'kube-url': { type: 'string' },
+      'core-only': { type: 'boolean' },
+      help: { short: 'h', type: 'boolean' },
+    },
+  });
+  if (v.help || !positionals.length) return console.log(usage);
+  const [cmd] = positionals,
+    files = v.file ?? [],
+    kube = v['kube-url'];
+  if (positionals.length !== 1 || !['bootstrap', 'compile', 'analyze', 'serve'].includes(cmd))
+    throw Error(usage);
+  if ((kube || v.watch) && cmd !== 'serve') throw Error('Use --watch and --kube-url with serve');
+  if (v['core-only'] && !kube) throw Error('--core-only requires --kube-url');
+  if (v.watch && (!files.length || files.includes('-'))) throw Error('--watch requires a file or directory');
+  if (v.delta && cmd !== 'bootstrap') throw Error('Use --delta with bootstrap');
+  if (cmd !== 'bootstrap' && !files.length && !kube) throw Error('Supply -f PATH or --kube-url');
+  const options = { gateway: v.gateway, namespace: v.namespace, bind: v.bind };
+  const port = Number(v.port ?? 15010);
+  let local = read(files);
+  if (cmd === 'analyze') return print(analyze(local, options));
+  if (cmd === 'compile') return print(compile(local, options));
+  if (cmd === 'bootstrap')
+    return print(
+      bootstrap(port, {
+        host: v.host,
+        delta: v.delta,
+        staticListeners: files.length ? compile(local, options).listeners : undefined,
+      }),
+    );
+
+  let plane: Awaited<ReturnType<typeof startControlPlane>> | undefined;
+  let remote: unknown[] = [];
+  function publish() {
+    if (!plane) return;
+    const old = plane.version;
+    const version = plane.update([...local, ...remote]);
+    if (old !== version) console.error('Published ' + version);
+  }
+  const watcher = kube
+    ? await watchKubernetes(
+        {
+          url: kube,
+          namespace: v.namespace,
+          onError: report,
+          kinds: v['core-only'] ? ['Service', 'Pod', 'EndpointSlice'] : undefined,
+        },
+        (items) => {
+          remote = items;
+          publish();
+        },
+      )
+    : undefined;
+  try {
+    const initial = remote;
+    plane = await startControlPlane([...local, ...initial], {
+      ...options,
+      port,
+      host: v.host,
+      onEvent: (event) => {
+        if (v.verbose || event.kind === 'nack') console.error(JSON.stringify(event));
+      },
+    });
+    console.error(
+      'ADS listening on ' + (v.host ?? '127.0.0.1') + ':' + plane.port + ' version ' + plane.version,
+    );
+    if (initial !== remote) {
+      try {
+        publish();
+      } catch (error) {
+        report(error);
+      }
+    }
+    let last = JSON.stringify(local),
+      lastError = '';
+    const timer = v.watch
+      ? setInterval(() => {
+          try {
+            const next = read(files);
+            const serialized = JSON.stringify(next);
+            if (serialized === last) return;
+            local = next;
+            last = serialized;
+            publish();
+            lastError = '';
+          } catch (error) {
+            if (lastError !== String(error)) report(error);
+            lastError = String(error);
+          }
+        }, 500)
+      : undefined;
+    await new Promise<void>((resolve) => {
+      process.once('SIGINT', resolve);
+      process.once('SIGTERM', resolve);
+    });
+    clearInterval(timer);
+  } finally {
+    plane?.close();
+    await watcher?.close();
+  }
+}
+main().catch((error) => {
+  report(error);
+  process.exitCode = 1;
+});

@@ -1,0 +1,6 @@
+istio-typescript
+
+src/envoy.json is a reduced protobuf descriptor derived from the Envoy v1.40.2 API
+(b2d89e0ae53916f28770771fbdd49c5c99c5c5a2), copyright The Envoy Authors.
+https://github.com/envoyproxy/envoy/tree/v1.40.2/api
+Licensed under the Apache License, Version 2.0.

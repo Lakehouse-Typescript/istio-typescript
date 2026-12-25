@@ -1,0 +1,58 @@
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: reviews
+spec:
+  hosts: [reviews.example.test]
+  location: MESH_INTERNAL
+  resolution: STATIC
+  ports:
+    - name: http
+      number: 18080
+      protocol: HTTP
+  endpoints:
+    - address: 127.0.0.1
+      ports: {http: 18081}
+      labels: {version: v1}
+    - address: 127.0.0.1
+      ports: {http: 18082}
+      labels: {version: v2}
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: reviews
+spec:
+  host: reviews.example.test
+  subsets:
+    - name: stable
+      labels: {version: v1}
+    - name: canary
+      labels: {version: v2}
+---
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: reviews
+spec:
+  hosts: [reviews.example.test]
+  http:
+    - name: health
+      match:
+        - uri: {exact: /health}
+      directResponse:
+        status: 200
+        body: {string: ready}
+    - name: preview
+      match:
+        - headers:
+            x-preview: {exact: "true"}
+      rewrite: {uri: /preview/}
+      headers:
+        response:
+          set: {x-version: canary}
+      route:
+        - destination: {host: reviews.example.test, subset: canary}
+    - name: default
+      route:
+        - destination: {host: reviews.example.test, subset: stable}
