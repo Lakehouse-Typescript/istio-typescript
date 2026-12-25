@@ -49,6 +49,7 @@ export const clusterName = (host: string, port: number, subset = '') =>
 
 function kubePorts(service: OfKind<'Service'>, resources: Resource[]): ServicePort[] {
   const { name, namespace } = service.metadata;
+  const requireReady = !service.spec.publishNotReadyAddresses;
   const pods = of(resources, 'Pod').filter((p) => p.metadata.namespace === namespace);
   const podByName = new Map(pods.map((p) => [p.metadata.name, p]));
   const slices = of(resources, 'EndpointSlice').filter(
@@ -71,7 +72,7 @@ function kubePorts(service: OfKind<'Service'>, resources: Resource[]): ServicePo
           )?.port;
           if (!port) continue;
           for (const ep of slice.endpoints) {
-            if (ep.conditions?.ready === false) continue;
+            if (requireReady && ep.conditions?.ready === false) continue;
             const ref = ep.targetRef;
             const pod =
               ref?.kind === 'Pod' && (ref.namespace ?? namespace) === namespace
@@ -89,7 +90,7 @@ function kubePorts(service: OfKind<'Service'>, resources: Resource[]): ServicePo
             !matches(pod.metadata.labels, service.spec.selector) ||
             !status?.podIP ||
             (status.phase && status.phase !== 'Running') ||
-            status.conditions?.some((c) => c.type === 'Ready' && c.status !== 'True')
+            (requireReady && status.conditions?.some((c) => c.type === 'Ready' && c.status !== 'True'))
           )
             continue;
           const target = p.targetPort ?? p.port;

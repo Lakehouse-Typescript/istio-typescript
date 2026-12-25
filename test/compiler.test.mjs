@@ -111,6 +111,18 @@ test('resolves short names in the resource namespace and selects ready Pods by l
   assert.equal(httpRoutes(snapshot)[0].route.cluster, 'outbound|8080|blue|catalog.shop.svc.cluster.test');
   assert(snapshot.routes[0].virtual_hosts[0].domains.includes('catalog'));
   assert(!compile(data).routes[0].virtual_hosts[0].domains.includes('catalog'));
+  service.spec.publishNotReadyAddresses = true;
+  const terminating = pod('terminating', false);
+  terminating.metadata.deletionTimestamp = '2026-01-01T00:00:00Z';
+  terminating.status.podIP = '10.0.0.8';
+  const stopped = pod('stopped', false);
+  stopped.status.phase = 'Failed';
+  stopped.status.podIP = '10.0.0.9';
+  assert.deepEqual(addresses(compile([...data, terminating, stopped]).endpoints[1]), [
+    { address: '10.0.0.2', port_value: 9000 },
+    { address: '10.0.0.3', port_value: 9000 },
+  ]);
+  service.spec.publishNotReadyAddresses = false;
   data.push({
     kind: 'EndpointSlice',
     apiVersion: 'discovery.k8s.io/v1',
@@ -122,6 +134,12 @@ test('resolves short names in the resource namespace and selects ready Pods by l
       { addresses: ['10.0.0.5'], conditions: { ready: false } },
     ],
   });
+  assert.deepEqual(addresses(compile(data).endpoints[1]), [{ address: '10.0.0.4', port_value: 9090 }]);
+  service.spec.publishNotReadyAddresses = true;
+  assert.deepEqual(addresses(compile(data).endpoints[0]), [
+    { address: '10.0.0.4', port_value: 9090 },
+    { address: '10.0.0.5', port_value: 9090 },
+  ]);
   assert.deepEqual(addresses(compile(data).endpoints[1]), [{ address: '10.0.0.4', port_value: 9090 }]);
 });
 

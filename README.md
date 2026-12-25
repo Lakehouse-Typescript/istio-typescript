@@ -140,7 +140,7 @@ The traffic model follows [Istio 1.32 networking](https://istio.io/latest/docs/r
 
 | Resource                       | Supported behavior                                                                                                                             |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Service and EndpointSlice      | DNS aliases, TCP ports on mixed-protocol Services, readiness, Pod labels, selector fallback                                                    |
+| Service and EndpointSlice      | DNS aliases, TCP ports on mixed-protocol Services, readiness, `publishNotReadyAddresses`, Pod labels, selector fallback                                                    |
 | ServiceEntry and WorkloadEntry | STATIC and DNS resolution, workload selectors, endpoint weights and port overrides                                                             |
 | DestinationRule                | Label subsets, port settings, load balancing, ring hash affinity, connection limits, outlier detection and TLS                                 |
 | VirtualService                 | Ordered HTTP matches, weights, rewrites, redirects, direct responses, request and response headers, retries, timeouts, mirrors and TCP routing |
@@ -165,7 +165,7 @@ istioctl validate -f examples/reviews.yaml
 istioctl analyze --use-kube=false examples/reviews.yaml
 ```
 
-The local benchmark measures median update time across 250 Services and 250 EndpointSlices. The local tests run envoy-typescript and a kubernetes-typescript API server. Setting `ENVOY_BIN` adds native Envoy HTTP, TCP and mutual TLS tests. The TLS test uses OpenSSL for temporary certificates. The package check installs a tarball into a fresh project, invokes the CLI, and compiles and runs a TypeScript consumer.
+The local benchmark measures median update time across 250 Services and 250 EndpointSlices. The local tests run envoy-typescript and a kubernetes-typescript API server. The live rollout test sends traffic through two proxies, one using Delta and one using SotW, during a canary switch and rollback. Setting `ENVOY_BIN` adds native Envoy HTTP, TCP and mutual TLS tests. The TLS test uses OpenSSL for temporary certificates. The package check installs a tarball into a fresh project, invokes the CLI, and compiles and runs a TypeScript consumer.
 
 To regenerate the reduced descriptor from an Envoy v1.40.2 source checkout, run `node scripts/generate-schema.mjs /path/to/envoy/api`. The checked-in descriptor supports ordinary builds.
 

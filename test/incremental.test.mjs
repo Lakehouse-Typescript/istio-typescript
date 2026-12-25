@@ -90,3 +90,18 @@ test('STATIC, DNS and selected WorkloadEntries reconcile identically to fresh co
   data[3].spec.labels.team = 'green';
   update('endpoints', 1, 2);
 });
+
+test('service publication changes and slice readiness agree with fresh compilation', async (t) => {
+  const data = [service('peer'), slice('peer')];
+  const endpoint = data[1].endpoints[0];
+  endpoint.conditions = { ready: false };
+  const update = await incremental(t, data);
+  data[0].spec.publishNotReadyAddresses = true;
+  update('full', 1, 1);
+  endpoint.conditions.ready = true;
+  update('endpoints', 1, 0);
+  endpoint.conditions.ready = false;
+  update('endpoints', 1, 0);
+  delete data[0].spec.publishNotReadyAddresses;
+  update('full', 1, 1);
+});

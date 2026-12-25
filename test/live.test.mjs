@@ -223,3 +223,66 @@ test(
     assert(!events.some((e) => e.kind === 'nack'), debug());
   },
 );
+
+test('Delta and SotW proxies apply and roll back the same route together', { timeout: 20000 }, async (t) => {
+  const backends = await Promise.all(['stable', 'canary'].map((id) => listen((_req, res) => res.end(id))));
+  const probes = await Promise.all([listen(), listen()]);
+  t.after(() =>
+    [...probes, ...backends].forEach((server) => {
+      server.closeAllConnections();
+      server.close();
+    }),
+  );
+  const ports = probes.map((server) => server.address().port);
+  const input = fixture
+    .replace('18080', ports[0])
+    .replace('18081', backends[0].address().port)
+    .replace('18082', backends[1].address().port);
+  const events = [];
+  const plane = await startControlPlane(input, { port: 0, onEvent: (e) => events.push(e) });
+  t.after(() => plane.close());
+  const nodes = ['sotw', 'delta'];
+  for (const [index, nodeId] of nodes.entries()) {
+    // Both listeners use the same RDS resource, on distinct local ports.
+    const staticListeners = structuredClone(compile(input).listeners);
+    staticListeners[0].address.socket_address.port_value = ports[index];
+    const config = bootstrap(plane.port, { nodeId, delta: index === 1, staticListeners });
+    const proxy = new EnvoyProxy(normalizeBootstrap(config));
+    t.after(() => proxy.stop());
+    await new Promise((resolve) => probes[index].close(resolve));
+    await proxy.start();
+  }
+  async function verify(expected, version) {
+    await until(
+      async () => {
+        const responses = await Promise.all(ports.map((port) => request(port)));
+        assert.deepEqual(
+          responses.map((r) => r.body),
+          [expected, expected],
+        );
+        for (const node of nodes)
+          assert(
+            events.some(
+              (e) =>
+                e.nodeId === node &&
+                e.kind === 'ack' &&
+                e.typeUrl === typeUrls.routes &&
+                e.version === version,
+            ),
+          );
+      },
+      () => JSON.stringify(events),
+    );
+    assert(!events.some((e) => e.kind === 'nack'));
+    events.length = 0;
+  }
+  const original = plane.version;
+  await verify('stable', original);
+  const canary = plane.update(input.replace('subset: stable', 'subset: canary'));
+  await verify('canary', canary);
+  assert.throws(() => plane.update(input.replace('subset: stable', 'subset: missing')), /unknown subset/);
+  assert.equal(plane.version, canary);
+  for (const port of ports) assert.equal((await request(port)).body, 'canary');
+  assert.equal(plane.update(input), original);
+  await verify('stable', original);
+});

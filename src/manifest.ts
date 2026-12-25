@@ -387,6 +387,7 @@ const resource = z.discriminatedUnion('kind', [
     spec: z.object({
       selector: labels.optional(),
       clusterIP: text.optional(),
+      publishNotReadyAddresses: z.boolean().optional(),
       ports: z
         .array(
           z.object({
