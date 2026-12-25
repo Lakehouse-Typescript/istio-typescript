@@ -30,7 +30,8 @@
     "prepack": "npm run build",
     "start": "node dist/cli.js",
     "demo": "npm run build && node examples/demo.mjs",
-    "lint": "npm run typecheck && prettier --check \"src/*.ts\" \"test/*.mjs\" \"scripts/*.mjs\" \"examples/*.mjs\"",
+    "lint": "npm run typecheck && npm run lint:format",
+    "lint:format": "prettier --check \"src/*.ts\" \"test/*.mjs\" \"scripts/*.mjs\" \"examples/*.mjs\"",
     "coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-include=\"dist/**/*.js\" test/*.test.mjs",
     "check:package": "npm run build && node scripts/check-package.mjs"
   },
