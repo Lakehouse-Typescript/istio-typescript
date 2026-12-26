@@ -1,10 +1,16 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { analyze, bootstrap, compile, parseManifests, startControlPlane, watchKubernetes } from './index.js';
 
-const usage = `Usage: istio-typescript <command> [options]
+const invokedName = process.argv[1]?.split(/[\\/]/).pop();
+const cliName = invokedName === 'istio-ts' || invokedName === 'istio-typescript'
+  ? invokedName
+  : 'istio';
+
+const usage = `Usage: ${cliName} <command> [options]
 
   analyze -f PATH        Validate references and print resource counts
   compile -f PATH        Print the Envoy v3 resource snapshot
@@ -28,7 +34,11 @@ const usage = `Usage: istio-typescript <command> [options]
   --ads-server-name DNS  Expected server identity for the TLS bootstrap
   --watch                Reload file changes while serving
   --verbose              Print stream events
-  --core-only            Watch Services, Pods and EndpointSlices with local policies`;
+  --core-only            Watch Services, Pods and EndpointSlices with local policies
+
+Options:
+  -h, --help  Show this help
+  --version   Print the version`;
 
 function read(files: string[]) {
   const paths = files.flatMap((file) =>
@@ -52,6 +62,11 @@ function read(files: string[]) {
 const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
 const report = (error: unknown) => console.error(error instanceof Error ? error.message : String(error));
 async function main() {
+  if (process.argv.length === 3 && process.argv[2] === '--version') {
+    const { version } = createRequire(import.meta.url)('../package.json') as { version: string };
+    console.log(version);
+    return;
+  }
   const { values: v, positionals } = parseArgs({
     allowPositionals: true,
     options: {
@@ -190,6 +205,11 @@ async function main() {
   }
 }
 main().catch((error) => {
-  report(error);
+  if (error instanceof Error && 'code' in error && error.code === 'ERR_PARSE_ARGS_UNKNOWN_OPTION') {
+    const message = error.message.split('. To specify a positional argument')[0];
+    console.error(`${cliName}: ${message}\nRun ${cliName} --help for usage.`);
+  } else {
+    report(error);
+  }
   process.exitCode = 1;
 });

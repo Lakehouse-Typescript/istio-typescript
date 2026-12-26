@@ -4,6 +4,8 @@ A TypeScript control plane for Istio traffic policies. Compile Kubernetes and Is
 
 ## Try it locally
 
+The installed command is `istio`. Its aliases are `istio-ts` and `istio-typescript`.
+
 Use Node.js 22.13 or newer in the project directory.
 
 ```sh
