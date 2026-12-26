@@ -116,8 +116,9 @@ function retryPolicy(r: NonNullable<HttpRoute['retries']>) {
   };
 }
 export function httpRoute(r: HttpRoute, m: Match, resolve: Resolve, hash?: Fields): Fields {
+  const name = [r.name, m.name].filter(Boolean).join('.');
   const base = {
-    name: [r.name, m.name].filter(Boolean).join('.'),
+    ...(name && { name }),
     match: routeMatch(m),
     ...mutations(r.headers, r.route?.length === 1 ? r.route[0].headers : undefined),
   };
