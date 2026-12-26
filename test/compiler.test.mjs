@@ -314,3 +314,63 @@ test('validates references in other proxy views and keeps versions stable across
   data[2].spec.http[2].route[0].destination.host = 'typo.example.test';
   assert.throws(() => analyze(data), /unknown destination typo.example.test/);
 });
+
+test('Pod selectors intersect all labels within the namespace and preserve endpoint order', () => {
+  const service = (name, selector, namespace = 'shop') => ({
+    kind: 'Service',
+    apiVersion: 'v1',
+    metadata: { name, namespace },
+    spec: { selector, ports: [{ port: 8080, name: 'http' }] },
+  });
+  const pod = (name, podIP, app, track, namespace = 'shop') => ({
+    kind: 'Pod',
+    apiVersion: 'v1',
+    metadata: { name, namespace, labels: { app, track } },
+    spec: {},
+    status: { podIP },
+  });
+  const selector = { app: 'reviews', track: 'blue' };
+  const data = [
+    service('reviews', selector),
+    service('reviews', selector, 'other'),
+    service('empty', {}),
+    service('missing', { region: 'west' }),
+    pod('z', '10.0.0.2', 'reviews', 'blue'),
+    pod('a', '10.0.0.1', 'reviews', 'blue'),
+    pod('b', '10.0.0.3', 'reviews', 'red'),
+    pod('c', '10.0.0.4', 'catalog', 'blue'),
+    pod('a', '10.0.0.5', 'reviews', 'blue', 'other'),
+  ];
+  const ips = (items) => compile(items).endpoints.map((e) => addresses(e).map((p) => p.address));
+  assert.deepEqual(ips(data), [['10.0.0.5'], [], [], ['10.0.0.1', '10.0.0.2']]);
+  assert.deepEqual(ips(data.reverse()), [['10.0.0.5'], [], [], ['10.0.0.1', '10.0.0.2']]);
+});
+
+test('mesh routes combine exact and wildcard hosts in order on the matching listener only', () => {
+  const entry = (name, hosts, number) =>
+    resource('ServiceEntry', name, {
+      hosts,
+      resolution: 'DNS',
+      ports: [{ name: 'http', number, protocol: 'HTTP' }],
+    });
+  const vs = resource('VirtualService', 'store', {
+    hosts: ['b.shop.test', '*.shop.test', 'absent.test'],
+    http: [{ directResponse: { status: 204 } }],
+  });
+  const snapshot = compile([
+    entry('shop', ['a.shop.test', 'b.shop.test'], 8080),
+    entry('other', ['other.test'], 9090),
+    vs,
+  ]);
+  const [other, shop] = snapshot.routes;
+  assert.deepEqual(
+    shop.virtual_hosts.map((v) => v.domains[0]),
+    ['b.shop.test', 'a.shop.test'],
+  );
+  assert(shop.virtual_hosts.every((v) => v.routes[0].direct_response.status === 204));
+  assert.deepEqual(
+    other.virtual_hosts.map((v) => v.domains[0]),
+    ['other.test'],
+  );
+  assert.deepEqual(snapshot.warnings, []);
+});

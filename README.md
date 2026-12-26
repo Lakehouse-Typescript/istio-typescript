@@ -159,13 +159,14 @@ Keep the plaintext ADS management port on loopback or a trusted private transpor
 npm run lint
 npm test
 npm run check:package
+node scripts/benchmark-compile.mjs 1000
 node scripts/benchmark-updates.mjs
 ENVOY_BIN=/path/to/envoy npm run coverage
 istioctl validate -f examples/reviews.yaml
 istioctl analyze --use-kube=false examples/reviews.yaml
 ```
 
-The local benchmark measures median update time across 250 Services and 250 EndpointSlices. The local tests run envoy-typescript and a kubernetes-typescript API server. The live rollout test sends traffic through two proxies, one using Delta and one using SotW, during a canary switch and rollback. Setting `ENVOY_BIN` adds native Envoy HTTP, TCP and mutual TLS tests. The TLS test uses OpenSSL for temporary certificates. The package check installs a tarball into a fresh project, invokes the CLI, and compiles and runs a TypeScript consumer.
+The compile benchmark measures median full compilation time for Pod selectors, EndpointSlices and exact VirtualService hosts. Pass the service count as its argument. The update benchmark measures median update time across 250 Services and 250 EndpointSlices. The local tests run envoy-typescript and a kubernetes-typescript API server. The live rollout test sends traffic through two proxies, one using Delta and one using SotW, during a canary switch and rollback. Setting `ENVOY_BIN` adds native Envoy HTTP, TCP and mutual TLS tests. The TLS test uses OpenSSL for temporary certificates. The package check installs a tarball into a fresh project, invokes the CLI, and compiles and runs a TypeScript consumer.
 
 To regenerate the reduced descriptor from an Envoy v1.40.2 source checkout, run `node scripts/generate-schema.mjs /path/to/envoy/api`. The checked-in descriptor supports ordinary builds.
 

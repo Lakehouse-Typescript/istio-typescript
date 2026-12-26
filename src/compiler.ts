@@ -196,12 +196,18 @@ export function compileResources(resources: Resource[], options: CompileOptions)
     const { port } = l,
       name = String(port);
     const vhosts = new Map<string, Snapshot['routes'][number]['virtual_hosts'][number]>();
+    // Mesh listener hosts are concrete service names. Gateways can also carry namespace patterns.
+    const meshHosts = selected === 'mesh' && virtuals.length ? new Set(l.hosts) : undefined;
     let tcp: Record<string, unknown> | undefined;
     for (const v of virtuals) {
       const ns = v.metadata.namespace;
       const hosts = new Set<string>();
       for (const h of v.spec.hosts) {
         const host = selected === 'mesh' ? fqdn(h, ns, domain) : h;
+        if (meshHosts && !host.startsWith('*')) {
+          if (meshHosts.has(host)) hosts.add(host);
+          continue;
+        }
         for (const allowed of l.hosts) {
           const common = intersect(allowed, host, ns, selected.split('/')[0]);
           if (common) hosts.add(common);

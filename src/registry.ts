@@ -47,14 +47,80 @@ export interface Service {
 export const clusterName = (host: string, port: number, subset = '') =>
   ['outbound', port, subset, host].join('|');
 
-function kubePorts(service: OfKind<'Service'>, resources: Resource[]): ServicePort[] {
-  const { name, namespace } = service.metadata;
-  const requireReady = !service.spec.publishNotReadyAddresses;
-  const pods = of(resources, 'Pod').filter((p) => p.metadata.namespace === namespace);
-  const podByName = new Map(pods.map((p) => [p.metadata.name, p]));
-  const slices = of(resources, 'EndpointSlice').filter(
-    (s) => s.metadata.namespace === namespace && s.metadata.labels['kubernetes.io/service-name'] === name,
-  );
+type Pod = OfKind<'Pod'>;
+
+function append<T>(groups: Map<string, T[]>, name: string, item: T) {
+  const group = groups.get(name);
+  if (group) group.push(item);
+  else groups.set(name, [item]);
+}
+
+function indexLabels(pods: Iterable<Pod>) {
+  const index = new Map<string, Map<string, Pod[]>>();
+  for (const pod of pods) {
+    for (const [label, value] of Object.entries(pod.metadata.labels)) {
+      let values = index.get(label);
+      if (!values) {
+        values = new Map();
+        index.set(label, values);
+      }
+      append(values, value, pod);
+    }
+  }
+  return index;
+}
+
+function kubeIndex(resources: Resource[], single: boolean) {
+  const slices = new Map<string, OfKind<'EndpointSlice'>[]>();
+  const pods = new Map<string, Map<string, Pod>>();
+  for (const r of resources) {
+    const { namespace, name, labels } = r.metadata;
+    if (r.kind === 'EndpointSlice') {
+      const service = labels['kubernetes.io/service-name'];
+      if (service) append(slices, namespace + '/' + service, r);
+    } else if (r.kind === 'Pod') {
+      let byName = pods.get(namespace);
+      if (!byName) {
+        byName = new Map();
+        pods.set(namespace, byName);
+      }
+      byName.set(name, r);
+    }
+  }
+
+  // Only build label indexes for namespaces that need selector fallback.
+  const indexes = new Map<string, ReturnType<typeof indexLabels>>();
+  function select(namespace: string, selector: Labels) {
+    const byName = pods.get(namespace);
+    const entries = Object.entries(selector);
+    if (!byName || !entries.length) return [];
+    const match = (pod: Pod) => matches(pod.metadata.labels, selector);
+    // A single-service update cannot reuse the label index.
+    if (single) return [...byName.values()].filter(match);
+    let index = indexes.get(namespace);
+    if (!index) {
+      index = indexLabels(byName.values());
+      indexes.set(namespace, index);
+    }
+    // Every bucket preserves manifest order. Check all labels on the smallest one.
+    let candidates: Pod[] | undefined;
+    for (const [label, value] of entries) {
+      const group = index.get(label)?.get(value);
+      if (!group) return [];
+      if (!candidates || group.length < candidates.length) candidates = group;
+    }
+    return candidates?.filter(match) ?? [];
+  }
+  return { slices, pods, select };
+}
+
+function kubePorts(service: OfKind<'Service'>, index: ReturnType<typeof kubeIndex>): ServicePort[] {
+  const { namespace } = service.metadata;
+  const { selector, publishNotReadyAddresses } = service.spec;
+  const requireReady = !publishNotReadyAddresses;
+  const slices = index.slices.get(key(service));
+  const podByName = index.pods.get(namespace);
+  const pods = !slices && selector ? index.select(namespace, selector) : [];
   return service.spec.ports
     .filter((p) => !p.protocol || p.protocol === 'TCP')
     .map((p) => {
@@ -65,7 +131,7 @@ function kubePorts(service: OfKind<'Service'>, resources: Resource[]): ServicePo
           ? 'HTTP2'
           : 'TCP';
       const endpoints: Endpoint[] = [];
-      if (slices.length) {
+      if (slices) {
         for (const slice of slices) {
           const port = slice.ports?.find(
             (s) => (s.name ?? '') === (p.name ?? '') && (!s.protocol || s.protocol === 'TCP'),
@@ -76,18 +142,17 @@ function kubePorts(service: OfKind<'Service'>, resources: Resource[]): ServicePo
             const ref = ep.targetRef;
             const pod =
               ref?.kind === 'Pod' && (ref.namespace ?? namespace) === namespace
-                ? podByName.get(ref.name)
+                ? podByName?.get(ref.name)
                 : undefined;
             for (const address of ep.addresses)
               endpoints.push({ address, port, labels: pod?.metadata.labels ?? {}, weight: 1 });
           }
         }
-      } else if (service.spec.selector && Object.keys(service.spec.selector).length) {
+      } else {
         for (const pod of pods) {
           const status = pod.status;
           if (
             pod.metadata.deletionTimestamp ||
-            !matches(pod.metadata.labels, service.spec.selector) ||
             !status?.podIP ||
             (status.phase && status.phase !== 'Running') ||
             (requireReady && status.conditions?.some((c) => c.type === 'Ready' && c.status !== 'True'))
@@ -119,14 +184,17 @@ export function registry(
     check(new Set(numbers).size === numbers.length, service.host + ': duplicate service port');
     services.set(service.host, service);
   }
-  for (const r of of(resources, 'Service')) {
+  let index: ReturnType<typeof kubeIndex> | undefined;
+  const kubeServices = of(resources, 'Service');
+  for (const r of kubeServices) {
     const { name, namespace: ns } = r.metadata;
     const host = fqdn(name, ns, domain);
     if (only && !only.has(host)) continue;
     const aliases = [host, name + '.' + ns + '.svc', name + '.' + ns];
     if (ns === namespace) aliases.push(name);
     if (r.spec.clusterIP && isIP(r.spec.clusterIP)) aliases.push(r.spec.clusterIP);
-    const ports = kubePorts(r, resources);
+    index ??= kubeIndex(resources, only?.size === 1 || kubeServices.length === 1);
+    const ports = kubePorts(r, index);
     if (ports.length) add({ host, namespace: ns, aliases, dns: false, ports });
   }
   for (const r of of(resources, 'ServiceEntry')) {
