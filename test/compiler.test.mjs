@@ -408,3 +408,11 @@ test('mesh routes combine exact and wildcard hosts in order on the matching list
   );
   assert.deepEqual(snapshot.warnings, []);
 });
+
+test('skips separated empty YAML documents and rejects explicit null resources', () => {
+  assert.deepEqual(parseManifests('---\n# comment\n---\n...\n'), []);
+  assert.deepEqual(parseManifests('---\n# comment\n---\n' + file + '\n---\n'), input());
+  for (const value of ['null', '~', '!!null null', "''", 'false']) {
+    assert.throws(() => parseManifests('---\n# empty\n---\n' + value), /document 2/);
+  }
+});

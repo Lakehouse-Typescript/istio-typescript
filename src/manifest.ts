@@ -1,6 +1,6 @@
 import { isIP } from 'node:net';
 import { RE2JS } from 're2js';
-import { parseAllDocuments } from 'yaml';
+import { isScalar, parseAllDocuments } from 'yaml';
 import { z } from 'zod';
 
 export class MeshError extends Error {
@@ -507,6 +507,9 @@ export function parseManifests(input: string | readonly unknown[]): Resource[] {
       if (doc.errors.length || doc.warnings.length) {
         errors.push(...[...doc.errors, ...doc.warnings].map((e) => where + ': ' + e.message));
       } else if (doc.contents !== null) {
+        // YAML represents an explicit empty document as a zero-width null scalar.
+        const node = doc.contents;
+        if (isScalar(node) && node.value === null && node.source === '' && !node.tag && !node.anchor) return;
         try {
           add(doc.toJS({ maxAliasCount: 50 }), where);
         } catch (e) {
