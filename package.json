@@ -2,6 +2,14 @@
   "name": "istio-typescript",
   "version": "0.1.0",
   "description": "Compile Istio traffic policies and serve Envoy v3 discovery from TypeScript.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Lakehouse-Typescript/istio-typescript.git"
+  },
+  "homepage": "https://github.com/Lakehouse-Typescript/istio-typescript#readme",
+  "bugs": {
+    "url": "https://github.com/Lakehouse-Typescript/istio-typescript/issues"
+  },
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
