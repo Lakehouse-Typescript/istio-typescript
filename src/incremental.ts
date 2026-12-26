@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { compileResources, type CompileOptions, type Snapshot } from './compiler.js';
-import { key, type Resource } from './manifest.js';
-import { clustersFor, fqdn, matches, of, registry } from './registry.js';
+import { key, type OfKind, type Resource } from './manifest.js';
+import { clustersFor, fqdn, matches, of, registry, workloadSelector } from './registry.js';
 
 export interface UpdateStats {
   mode: 'full' | 'endpoints' | 'unchanged';
@@ -21,7 +21,7 @@ function affectedHosts(previous: Resource[], resources: Resource[], domain: stri
   const hosts = new Set<string>(),
     pods = new Set<string>();
   const podLabels = new Map<string, Resource['metadata']['labels'][]>();
-  const workloads = new Set<string>();
+  const workloads: OfKind<'WorkloadEntry'>[] = [];
   function inspect(r: Resource) {
     const ns = r.metadata.namespace;
     if (r.kind === 'Pod') {
@@ -32,7 +32,7 @@ function affectedHosts(previous: Resource[], resources: Resource[], domain: stri
     } else if (r.kind === 'EndpointSlice') {
       const name = r.metadata.labels['kubernetes.io/service-name'];
       if (name) hosts.add(fqdn(name, ns, domain));
-    } else if (r.kind === 'WorkloadEntry') workloads.add(ns);
+    } else if (r.kind === 'WorkloadEntry') workloads.push(r);
     else return false;
     return true;
   }
@@ -69,11 +69,14 @@ function affectedHosts(previous: Resource[], resources: Resource[], domain: stri
         inspect(slice);
     }
   }
-  if (workloads.size)
+  if (workloads.length) {
+    const select = workloadSelector(workloads);
     for (const entry of of(resources, 'ServiceEntry')) {
-      if (entry.spec.workloadSelector && workloads.has(entry.metadata.namespace))
+      const selector = entry.spec.workloadSelector;
+      if (selector && select(entry.metadata.namespace, selector.labels).length)
         for (const host of entry.spec.hosts) hosts.add(host);
     }
+  }
   return hosts;
 }
 

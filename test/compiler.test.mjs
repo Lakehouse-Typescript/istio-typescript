@@ -168,6 +168,40 @@ test('ServiceEntry workload selection, port override, DNS fallback and empty sub
   assert.equal(analyze([entry]).endpoints, 0);
 });
 
+test('WorkloadEntry selectors use effective labels, namespace and stable endpoint order', () => {
+  const entry = (name, labels) =>
+    resource('ServiceEntry', name, {
+      hosts: [name + '.example.test'],
+      ports: [{ number: 8080, name: 'http', protocol: 'HTTP' }],
+      resolution: 'STATIC',
+      workloadSelector: { labels },
+    });
+  const vm = (name, address, track, namespace = 'default', team = 'store') => ({
+    ...resource('WorkloadEntry', name, { address, labels: { track } }, namespace),
+    metadata: { name, namespace, labels: { team, track: 'red' } },
+  });
+  const data = [
+    entry('all', {}),
+    entry('blue', { team: 'store', track: 'blue' }),
+    entry('missing', { zone: 'west' }),
+    entry('red', { track: 'red' }),
+    vm('z', '10.1.0.3', 'blue'),
+    vm('a', '10.1.0.1', 'blue'),
+    vm('b', '10.1.0.2', 'red'),
+    vm('c', '10.1.0.4', 'blue', 'default', 'other'),
+    vm('a', '10.2.0.1', 'blue', 'other'),
+  ];
+  const ips = (items) => compile(items).endpoints.map((e) => addresses(e).map((p) => p.address));
+  const expected = [
+    ['10.1.0.1', '10.1.0.2', '10.1.0.4', '10.1.0.3'],
+    ['10.1.0.1', '10.1.0.3'],
+    [],
+    ['10.1.0.2'],
+  ];
+  assert.deepEqual(ips(data), expected);
+  assert.deepEqual(ips(data.reverse()), expected);
+});
+
 test('gateway selection intersects wildcard and namespace-qualified hosts and honors per-match gateways', () => {
   const data = input(),
     vs = data[2];

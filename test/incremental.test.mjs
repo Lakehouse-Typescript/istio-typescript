@@ -91,6 +91,44 @@ test('STATIC, DNS and selected WorkloadEntries reconcile identically to fresh co
   update('endpoints', 1, 2);
 });
 
+test('WorkloadEntry updates rebuild only old and new selector matches', async (t) => {
+  const apiVersion = 'networking.istio.io/v1';
+  const data = ['blue', 'red', 'green'].map((track) => ({
+    apiVersion,
+    kind: 'ServiceEntry',
+    metadata: { name: track },
+    spec: {
+      hosts: [track + '.example.test'],
+      ports: [{ number: 8080, name: 'http', protocol: 'HTTP' }],
+      resolution: track === 'red' ? 'DNS' : 'STATIC',
+      workloadSelector: { labels: { team: 'store', track } },
+    },
+  }));
+  const update = await incremental(t, data);
+  const vm = {
+    apiVersion,
+    kind: 'WorkloadEntry',
+    metadata: { name: 'vm', labels: { team: 'store', track: 'green' } },
+    spec: { address: '10.0.0.1', labels: { track: 'other' } },
+  };
+  data.push(vm);
+  update('unchanged', 0, 0);
+  vm.spec.labels.track = 'blue';
+  update('endpoints', 1, 1);
+  vm.spec.address = '10.0.0.2';
+  update('endpoints', 1, 1);
+  vm.spec.labels.track = 'red';
+  update('endpoints', 2, 2);
+  delete vm.spec.labels;
+  update('endpoints', 2, 2);
+  vm.metadata.namespace = 'other';
+  update('endpoints', 1, 1);
+  vm.metadata.namespace = 'default';
+  update('endpoints', 1, 1);
+  data.pop();
+  update('endpoints', 1, 1);
+});
+
 test('service publication changes and slice readiness agree with fresh compilation', async (t) => {
   const data = [service('peer'), slice('peer')];
   const endpoint = data[1].endpoints[0];

@@ -113,7 +113,7 @@ Grant list and watch permissions for Services, Pods, EndpointSlices, ServiceEntr
 
 The initial list publishes immediately. Watch updates share a 20 ms batching window. Set `batchMs: 0` for immediate delivery. Changes to resource versions and managed fields alone advance the watch cursor silently. TCP ports on mixed-protocol Services stay available, and `analyze` lists skipped UDP and SCTP ports.
 
-Each update validates the input. Endpoint changes rebuild the affected services and reuse existing route and listener data. Structural changes such as a new routing policy trigger a full compile. Both paths reuse encoded resources with identical contents. Inspect `server.lastUpdate` for the compilation mode, services rebuilt and resources encoded across all views.
+Each update validates the input. Endpoint changes rebuild the affected services and reuse existing route and listener data. A WorkloadEntry change rebuilds only ServiceEntries whose selectors match its old or new labels in the same namespace. Labels in `spec.labels` override keys in `metadata.labels`. Structural changes such as a new routing policy trigger a full compile. Both paths reuse encoded resources with identical contents. Inspect `server.lastUpdate` for the compilation mode, services rebuilt and resources encoded across all views.
 
 ## Authorize gateway traffic
 
@@ -161,12 +161,15 @@ npm test
 npm run check:package
 node scripts/benchmark-compile.mjs 1000
 node scripts/benchmark-updates.mjs
+node scripts/benchmark-workloads.mjs 1000
 ENVOY_BIN=/path/to/envoy npm run coverage
 istioctl validate -f examples/reviews.yaml
 istioctl analyze --use-kube=false examples/reviews.yaml
 ```
 
-The compile benchmark measures median full compilation time for Pod selectors, EndpointSlices and exact VirtualService hosts. Pass the service count as its argument. The update benchmark measures median update time across 250 Services and 250 EndpointSlices. The local tests run envoy-typescript and a kubernetes-typescript API server. The live rollout test sends traffic through two proxies, one using Delta and one using SotW, during a canary switch and rollback. Setting `ENVOY_BIN` adds native Envoy HTTP, TCP and mutual TLS tests. The TLS test uses OpenSSL for temporary certificates. The package check installs a tarball into a fresh project, invokes the CLI, and compiles and runs a TypeScript consumer.
+The compile benchmark measures median full compilation time for Pod selectors, EndpointSlices and exact VirtualService hosts. The update benchmark measures median update time across 250 Services and 250 EndpointSlices. The workload benchmark measures full compilation and a single VM address change with one WorkloadEntry per ServiceEntry. Both the compile and workload benchmarks accept a service count.
+
+The local tests run envoy-typescript and a kubernetes-typescript API server. The live rollout test sends traffic through two proxies, one using Delta and one using SotW, during a canary switch and rollback. Setting `ENVOY_BIN` adds native Envoy HTTP, TCP and mutual TLS tests. The TLS test uses OpenSSL for temporary certificates. The package check installs a tarball into a fresh project, invokes the CLI, and compiles and runs a TypeScript consumer.
 
 To regenerate the reduced descriptor from an Envoy v1.40.2 source checkout, run `node scripts/generate-schema.mjs /path/to/envoy/api`. The checked-in descriptor supports ordinary builds.
 

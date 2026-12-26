@@ -55,19 +55,58 @@ function append<T>(groups: Map<string, T[]>, name: string, item: T) {
   else groups.set(name, [item]);
 }
 
-function indexLabels(pods: Iterable<Pod>) {
-  const index = new Map<string, Map<string, Pod[]>>();
-  for (const pod of pods) {
-    for (const [label, value] of Object.entries(pod.metadata.labels)) {
+function indexLabels<T>(items: Iterable<T>, labelsOf: (item: T) => Labels) {
+  const index = new Map<string, Map<string, T[]>>();
+  for (const item of items) {
+    for (const [label, value] of Object.entries(labelsOf(item))) {
       let values = index.get(label);
       if (!values) {
         values = new Map();
         index.set(label, values);
       }
-      append(values, value, pod);
+      append(values, value, item);
     }
   }
   return index;
+}
+
+function labelSelector<T>(
+  groups: ReadonlyMap<string, T[] | Map<string, T>>,
+  labelsOf: (item: T) => Labels,
+  single: boolean,
+) {
+  const indexes = new Map<string, ReturnType<typeof indexLabels<T>>>();
+  return (namespace: string, selector: Labels) => {
+    const group = groups.get(namespace);
+    if (!group) return [];
+    const entries = Object.entries(selector);
+    if (!entries.length) return [...group.values()];
+    const match = (item: T) => matches(labelsOf(item), selector);
+    // A single-service update cannot reuse the label index.
+    if (single) return [...group.values()].filter(match);
+    let index = indexes.get(namespace);
+    if (!index) {
+      index = indexLabels(group.values(), labelsOf);
+      indexes.set(namespace, index);
+    }
+    // Every bucket preserves manifest order. Check all labels on the smallest one.
+    let candidates: T[] | undefined;
+    for (const [label, value] of entries) {
+      const bucket = index.get(label)?.get(value);
+      if (!bucket) return [];
+      if (!candidates || bucket.length < candidates.length) candidates = bucket;
+    }
+    return candidates?.filter(match) ?? [];
+  };
+}
+
+export function workloadSelector(workloads: OfKind<'WorkloadEntry'>[], single = false) {
+  type Workload = OfKind<'WorkloadEntry'>['spec'] & { labels: Labels };
+  const groups = new Map<string, Workload[]>();
+  for (const { metadata, spec } of workloads) {
+    append(groups, metadata.namespace, { ...spec, labels: { ...metadata.labels, ...spec.labels } });
+  }
+  return labelSelector(groups, (w) => w.labels, single);
 }
 
 function kubeIndex(resources: Resource[], single: boolean) {
@@ -87,30 +126,7 @@ function kubeIndex(resources: Resource[], single: boolean) {
       byName.set(name, r);
     }
   }
-
-  // Only build label indexes for namespaces that need selector fallback.
-  const indexes = new Map<string, ReturnType<typeof indexLabels>>();
-  function select(namespace: string, selector: Labels) {
-    const byName = pods.get(namespace);
-    const entries = Object.entries(selector);
-    if (!byName || !entries.length) return [];
-    const match = (pod: Pod) => matches(pod.metadata.labels, selector);
-    // A single-service update cannot reuse the label index.
-    if (single) return [...byName.values()].filter(match);
-    let index = indexes.get(namespace);
-    if (!index) {
-      index = indexLabels(byName.values());
-      indexes.set(namespace, index);
-    }
-    // Every bucket preserves manifest order. Check all labels on the smallest one.
-    let candidates: Pod[] | undefined;
-    for (const [label, value] of entries) {
-      const group = index.get(label)?.get(value);
-      if (!group) return [];
-      if (!candidates || group.length < candidates.length) candidates = group;
-    }
-    return candidates?.filter(match) ?? [];
-  }
+  const select = labelSelector(pods, (pod) => pod.metadata.labels, single);
   return { slices, pods, select };
 }
 
@@ -120,7 +136,8 @@ function kubePorts(service: OfKind<'Service'>, index: ReturnType<typeof kubeInde
   const requireReady = !publishNotReadyAddresses;
   const slices = index.slices.get(key(service));
   const podByName = index.pods.get(namespace);
-  const pods = !slices && selector ? index.select(namespace, selector) : [];
+  // An empty Kubernetes selector selects no Pods. An empty workloadSelector matches all VMs.
+  const pods = !slices && selector && Object.keys(selector).length ? index.select(namespace, selector) : [];
   return service.spec.ports
     .filter((p) => !p.protocol || p.protocol === 'TCP')
     .map((p) => {
@@ -197,16 +214,20 @@ export function registry(
     const ports = kubePorts(r, index);
     if (ports.length) add({ host, namespace: ns, aliases, dns: false, ports });
   }
-  for (const r of of(resources, 'ServiceEntry')) {
+  const entries = of(resources, 'ServiceEntry');
+  let selectWorkloads: ReturnType<typeof workloadSelector> | undefined;
+  for (const r of entries) {
     const { spec, metadata } = r;
     if (only && !spec.hosts.some((host) => only.has(host))) continue;
     const dns = spec.resolution === 'DNS';
-    const workloads = spec.workloadSelector
-      ? of(resources, 'WorkloadEntry')
-          .filter((w) => w.metadata.namespace === metadata.namespace)
-          .map((w) => ({ ...w.spec, labels: { ...w.metadata.labels, ...w.spec.labels } }))
-          .filter((w) => matches(w.labels, spec.workloadSelector!.labels))
-      : spec.endpoints;
+    let workloads = spec.endpoints;
+    if (spec.workloadSelector) {
+      selectWorkloads ??= workloadSelector(
+        of(resources, 'WorkloadEntry'),
+        only?.size === 1 || entries.length === 1,
+      );
+      workloads = selectWorkloads(metadata.namespace, spec.workloadSelector.labels);
+    }
     check(
       new Set(spec.ports.map((p) => p.name)).size === spec.ports.length,
       key(r) + ': duplicate port name',
