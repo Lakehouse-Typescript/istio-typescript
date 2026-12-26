@@ -1,6 +1,8 @@
-# istio-typescript
+# Istio TypeScript — Traffic policies for Envoy
 
-A TypeScript control plane for Istio traffic policies. Compile Kubernetes and Istio resources into Envoy v3 configuration, inspect routes locally, or stream live updates over gRPC.
+Compile Istio and Kubernetes resources into Envoy v3 configuration with a TypeScript control plane. Inspect routes locally or stream live updates to Envoy over gRPC.
+
+[Quick start](#try-it-locally) · [Features](https://github.com/Lakehouse-Typescript/istio-typescript/blob/main/FEATURES.md) · [Envoy](#run-with-envoy) · [Embedded API](#embed-the-control-plane) · [Compatibility](#compatibility)
 
 ## Try it locally
 

@@ -1,7 +1,7 @@
 {
   "name": "istio-typescript",
   "version": "0.1.0",
-  "description": "Compile Istio traffic policies and serve Envoy v3 discovery from TypeScript.",
+  "description": "Compile Istio and Kubernetes resources into Envoy v3 configuration with a TypeScript control plane.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/istio-typescript.git"
