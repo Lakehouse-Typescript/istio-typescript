@@ -26,6 +26,10 @@ canary /preview/books
 
 ## Inspect a manifest
 
+Use `analyze` for a quick check before generating the full Envoy
+configuration. For the bundled reviews manifest, expect an empty
+`warnings` list, one listener, and one route.
+
 ```sh
 npm run build
 node dist/cli.js analyze -f examples/reviews.yaml
