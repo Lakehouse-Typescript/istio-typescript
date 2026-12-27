@@ -168,8 +168,9 @@ Keep the plaintext ADS management port on loopback or a trusted private transpor
 
 ## Handle errors
 
-Import `MeshError` from
-`istio-typescript/errors`. Read `diagnostics` for the individual manifest problems.
+Import `isMeshError` from `istio-typescript` or `istio-typescript/errors`.
+`isMeshError(error)` narrows a caught value to `MeshError`. Use
+`error.diagnostics` for the individual manifest problems.
 
 ## Development
 

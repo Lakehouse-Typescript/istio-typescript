@@ -292,8 +292,10 @@ for (const delta of [false, true]) {
     const probe = await listen();
     const port = probe.address().port;
     await new Promise((done) => probe.close(done));
-    const input = readFileSync(new URL('../examples/gateway/reviews.yaml', import.meta.url), 'utf8')
-      .replace('18090', String(port));
+    const input = readFileSync(new URL('../examples/gateway/reviews.yaml', import.meta.url), 'utf8').replace(
+      '18090',
+      String(port),
+    );
     const gateway = 'default/edge';
     const snapshot = compile(input, { gateway });
     for (const route of snapshot.routes[0].virtual_hosts[0].routes) {
@@ -308,12 +310,18 @@ for (const delta of [false, true]) {
       plane.close();
     });
     await proxy.start();
-    await until(async () => {
-      const health = await request(port, '/health', { host: 'reviews.example.test' });
-      assert.equal(health.status, 200);
-      assert.equal(health.body, 'ready');
-    }, () => JSON.stringify(events));
+    await until(
+      async () => {
+        const health = await request(port, '/health', { host: 'reviews.example.test' });
+        assert.equal(health.status, 200);
+        assert.equal(health.body, 'ready');
+      },
+      () => JSON.stringify(events),
+    );
     assert.equal((await request(port, '/admin', { host: 'reviews.example.test' })).status, 403);
-    assert.deepEqual(events.filter((e) => e.kind === 'nack'), []);
+    assert.deepEqual(
+      events.filter((e) => e.kind === 'nack'),
+      [],
+    );
   });
 }

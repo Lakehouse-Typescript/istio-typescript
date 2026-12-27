@@ -6,9 +6,7 @@ import { parseArgs } from 'node:util';
 import { analyze, bootstrap, compile, parseManifests, startControlPlane, watchKubernetes } from './index.js';
 
 const invokedName = process.argv[1]?.split(/[\\/]/).pop();
-const cliName = invokedName === 'istio-ts' || invokedName === 'istio-typescript'
-  ? invokedName
-  : 'istio';
+const cliName = invokedName === 'istio-ts' || invokedName === 'istio-typescript' ? invokedName : 'istio';
 
 const usage = `Usage: ${cliName} <command> [options]
 

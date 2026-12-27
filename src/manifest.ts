@@ -521,3 +521,7 @@ export function parseManifests(input: string | readonly unknown[]): Resource[] {
   if (errors.length) throw new MeshError(errors);
   return resources;
 }
+
+export function isMeshError(error: unknown): error is MeshError {
+  return error instanceof MeshError;
+}
