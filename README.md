@@ -38,6 +38,11 @@ node dist/cli.js compile -f examples/reviews.yaml
 
 Analysis reports resource counts, warnings, and a version derived from the encoded resources. Compilation prints the listener, route, cluster, and endpoint configuration as JSON. Use repeated `-f` arguments for a set of files, a directory for its top-level YAML and JSON files, or `-f -` for standard input.
 
+To try a routing change, edit a copy of `examples/reviews.yaml` and run
+`analyze` on both files separately. Compare the versions to see whether
+the generated configuration changed. Use `compile` to inspect the selected
+cluster and rewritten path for the preview header.
+
 ## Run with Envoy
 
 Start the discovery service in one terminal.
