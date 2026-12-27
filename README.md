@@ -166,6 +166,11 @@ Gateway `SIMPLE` and `MUTUAL` modes read `serverCertificate` and `privateKey` on
 
 Keep the plaintext ADS management port on loopback or a trusted private transport. Use trusted manifests and proxy-local certificate paths. Data traffic and management traffic have separate transport settings.
 
+## Handle errors
+
+Import `MeshError` from
+`istio-typescript/errors`. Read `diagnostics` for the individual manifest problems.
+
 ## Development
 
 ```sh
