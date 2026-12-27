@@ -58,23 +58,37 @@ function normalize(kind: Kind, item: Item) {
   return { ...item, kind, apiVersion: group.slice(group.indexOf('/') + 1) };
 }
 
-async function* lines(stream: ReadableStream<Uint8Array>) {
+async function* lines(stream: ReadableStream<Uint8Array>, signal: AbortSignal) {
   const reader = stream.getReader();
   const decoder = new TextDecoder();
+  const cancel = () => {
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  signal.addEventListener('abort', cancel, { once: true });
   let pending = '';
   try {
-    while (true) {
+    for (;;) {
+      signal.throwIfAborted();
       const { done, value } = await reader.read();
-      if (done) break;
-      const parts = (pending + decoder.decode(value, { stream: true })).split('\n');
-      pending = parts.pop()!;
-      for (const line of parts) if (line.trim()) yield line;
+      signal.throwIfAborted();
+      // Scan each chunk once, even for events split across many reads.
+      const text = decoder.decode(value, { stream: !done });
+      let start = 0;
+      for (let end = text.indexOf('\n'); end !== -1; end = text.indexOf('\n', start)) {
+        check(pending.length + end - start < 16777216, 'Watch event exceeds 16 MiB');
+        const line = pending + text.slice(start, end);
+        pending = '';
+        start = end + 1;
+        if (line.trim()) yield line;
+      }
+      pending += text.slice(start);
       check(pending.length < 16777216, 'Watch event exceeds 16 MiB');
+      if (done) break;
     }
-    pending += decoder.decode();
     if (pending.trim()) yield pending;
   } finally {
-    await reader.cancel().catch(() => {});
+    signal.removeEventListener('abort', cancel);
+    cancel();
     reader.releaseLock();
   }
 }
@@ -121,7 +135,7 @@ export async function watchKubernetes(options: KubernetesOptions, apply: (items:
         redirect: 'error',
       });
       if (!response.ok) {
-        await response.body?.cancel();
+        void response.body?.cancel().catch(() => {});
         throw Error('List ' + s.kind + ': HTTP ' + response.status);
       }
       const page = (await response.json()) as List;
@@ -150,17 +164,18 @@ export async function watchKubernetes(options: KubernetesOptions, apply: (items:
     url.searchParams.set('resourceVersion', s.revision);
     url.searchParams.set('allowWatchBookmarks', 'true');
     url.searchParams.set('timeoutSeconds', '300');
+    const watchSignal = AbortSignal.any([signal, AbortSignal.timeout(330000)]);
     const response = await request(url, {
-      signal: AbortSignal.any([signal, AbortSignal.timeout(330000)]),
+      signal: watchSignal,
       redirect: 'error',
     });
     if (!response.ok || !response.body) {
-      await response.body?.cancel();
+      void response.body?.cancel().catch(() => {});
       if (response.status === 410) return 'expired';
       throw Error('Watch ' + s.kind + ': HTTP ' + response.status);
     }
-    for await (const line of lines(response.body)) {
-      signal.throwIfAborted();
+    for await (const line of lines(response.body, watchSignal)) {
+      watchSignal.throwIfAborted();
       const { type, object } = JSON.parse(line);
       if (type === 'ERROR' && object?.code === 410) return 'expired';
       check(

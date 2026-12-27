@@ -82,6 +82,21 @@ test(
   },
 );
 
+test('a failed list reports its HTTP status even if disposing of the body fails', async () => {
+  const body = new ReadableStream({
+    cancel() {
+      throw new Error('cleanup failed');
+    },
+  });
+  await assert.rejects(
+    watchKubernetes(
+      { url: 'http://localhost', kinds: ['Pod'], fetch: async () => new Response(body, { status: 503 }) },
+      () => {},
+    ),
+    /List Pod: HTTP 503/,
+  );
+});
+
 test('pagination, split watch records, bookmarks, expired revision, relist and shutdown', async () => {
   const requests = [],
     updates = [],
@@ -105,7 +120,8 @@ test('pagination, split watch records, bookmarks, expired revision, relist and s
         },
       }),
     ),
-    new Response('', { status: 410 }),
+    // A stale watch must relist even if the transport never finishes cleanup.
+    new Response(new ReadableStream({ cancel: () => new Promise(() => {}) }), { status: 410 }),
     Response.json({ metadata: { resourceVersion: '30' }, items: [meta('four', '25')] }),
   ];
   const watcher = await watchKubernetes(
@@ -246,4 +262,28 @@ test('watch batches related changes, skips bookkeeping and cancels a pending bat
   await delay(25);
   assert.equal(updates.length, 2);
   assert.deepEqual(errors, []);
+});
+
+test('close interrupts a pending read even when custom fetch ignores the signal', { timeout: 5000 }, async () => {
+  let canceled = false;
+  const body = new ReadableStream({
+    cancel() {
+      canceled = true;
+      return new Promise(() => {});
+    },
+  });
+  const watcher = await watchKubernetes(
+    {
+      url: 'http://localhost',
+      kinds: ['Pod'],
+      fetch: async (url) =>
+        url.searchParams.has('watch')
+          ? new Response(body)
+          : Response.json({ metadata: { resourceVersion: '1' }, items: [] }),
+    },
+    () => {},
+  );
+  await watcher.close();
+  assert.equal(canceled, true);
+  assert.equal(body.locked, false);
 });

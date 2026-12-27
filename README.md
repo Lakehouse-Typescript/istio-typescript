@@ -2,7 +2,7 @@
 
 Compile Istio and Kubernetes resources into Envoy v3 configuration with a TypeScript control plane. Inspect routes locally or stream live updates to Envoy over gRPC.
 
-[Quick start](#try-it-locally) · [Features](https://github.com/Lakehouse-Typescript/istio-typescript/blob/main/FEATURES.md) · [Envoy](#run-with-envoy) · [Embedded API](#embed-the-control-plane) · [Compatibility](#compatibility)
+[Quick start](#try-it-locally) · [Gateway access](#authorize-gateway-traffic) · [Features](https://github.com/Lakehouse-Typescript/istio-typescript/blob/main/FEATURES.md) · [Envoy](#run-with-envoy) · [Embedded API](#embed-the-control-plane) · [Compatibility](#compatibility)
 
 ## Try it locally
 
@@ -25,6 +25,9 @@ canary /preview/books
 [The example manifest](examples/reviews.yaml) gives each backend a version label. A DestinationRule groups them into subsets. A VirtualService selects the canary for preview requests, rewrites its path, and routes other requests to the stable subset.
 
 ## Inspect a manifest
+
+Start with the [reviews manifest](examples/reviews.yaml). Compare its route
+rules with the generated configuration before [starting Envoy](#run-with-envoy).
 
 Use `analyze` for a quick check before generating the full Envoy
 configuration. For the bundled reviews manifest, expect an empty
@@ -69,6 +72,12 @@ Expect `ready`. Edit the response body in the YAML and repeat the request. The w
 The default bootstrap uses State of the World ADS. Add `--delta` to select Delta ADS. For envoy-typescript 0.2.0, use `bootstrap -f examples/reviews.yaml` to supply listeners at startup. Clusters, endpoints, and routes stay dynamic in this mode. Regenerate that bootstrap for listener changes.
 
 ## Embed the control plane
+
+After `npm run build`, save this example as `plane.mjs` in the checkout and
+run `node plane.mjs`. The example starts discovery on an available port,
+prints a Delta ADS bootstrap, applies a manifest change and closes the
+listener. You can run it independently of the Envoy proxy and the demo
+backends.
 
 ```ts
 import { readFileSync } from 'node:fs';
