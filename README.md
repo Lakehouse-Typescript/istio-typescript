@@ -191,6 +191,17 @@ The local tests run envoy-typescript and a kubernetes-typescript API server. The
 
 To regenerate the reduced descriptor from an Envoy v1.40.2 source checkout, run `node scripts/generate-schema.mjs /path/to/envoy/api`. The checked-in descriptor supports ordinary builds.
 
+### Check gateway policy order
+
+The gateway fixtures combine selectors, negative matches and overlapping
+rules. They verify that a matching `DENY` rule takes precedence over `ALLOW`
+and cover TCP requests with HTTP-only attributes.
+
+```sh
+npm run build
+node --test test/policies.test.mjs
+```
+
 ## License
 
 [Apache License 2.0](LICENSE) · [Attribution](NOTICE)
