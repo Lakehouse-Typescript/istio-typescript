@@ -2,6 +2,14 @@
   "name": "istio-typescript",
   "version": "0.1.0",
   "description": "Compile Istio and Kubernetes resources into Envoy v3 configuration with a TypeScript control plane.",
+  "keywords": [
+    "istio",
+    "kubernetes",
+    "envoy",
+    "service-mesh",
+    "control-plane",
+    "typescript"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Lakehouse-Typescript/istio-typescript.git"
@@ -37,6 +45,8 @@
     "dist",
     "examples",
     "README.md",
+    "FEATURES.md",
+    "GUIDE.md",
     "LICENSE",
     "NOTICE"
   ],
