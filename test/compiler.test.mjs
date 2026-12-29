@@ -349,6 +349,51 @@ test('validates references in other proxy views and keeps versions stable across
   assert.throws(() => analyze(data), /unknown destination typo.example.test/);
 });
 
+test('typed API lists supply missing type metadata and validate explicit member types', () => {
+  const service = {
+    metadata: { name: 'receipts', namespace: 'sales' },
+    spec: { ports: [{ name: 'http', port: 8080, targetPort: 'web' }] },
+  };
+  const services = { apiVersion: 'v1', kind: 'ServiceList', items: [service] };
+  const slices = {
+    apiVersion: 'discovery.k8s.io/v1',
+    kind: 'EndpointSliceList',
+    items: [
+      {
+        metadata: {
+          name: 'receipts-a',
+          namespace: 'sales',
+          labels: { 'kubernetes.io/service-name': 'receipts' },
+        },
+        addressType: 'IPv4',
+        ports: [{ name: 'http', port: 8888 }],
+        endpoints: [{ addresses: ['127.0.0.1'] }],
+      },
+    ],
+  };
+  const items = [services, slices];
+  const copy = structuredClone(items);
+  const expected = [
+    { ...service, apiVersion: 'v1', kind: 'Service' },
+    { ...slices.items[0], apiVersion: slices.apiVersion, kind: 'EndpointSlice' },
+  ];
+  assert.deepEqual(compile(items), compile(expected));
+  assert.deepEqual(compile(JSON.stringify({ kind: 'List', items })), compile(expected));
+  assert.deepEqual(items, copy);
+  assert.throws(() => compile([...items, expected[0]]), /duplicate Service sales\/receipts/);
+  for (const mismatch of [{ kind: 'Pod' }, { apiVersion: 'v2' }]) {
+    assert.throws(
+      () => compile([{ ...services, items: [{ ...service, ...mismatch }] }]),
+      /items\[0\]: expected v1 Service/,
+    );
+  }
+  assert.throws(
+    () => compile([{ ...slices, apiVersion: 'v1', items: [] }]),
+    /invalid apiVersion for EndpointSliceList/,
+  );
+  assert.throws(() => compile([{ kind: 'UnknownList', apiVersion: 'v1', items: [] }]), MeshError);
+});
+
 test('Pod selectors intersect all labels within the namespace and preserve endpoint order', () => {
   const service = (name, selector, namespace = 'shop') => ({
     kind: 'Service',
@@ -378,6 +423,53 @@ test('Pod selectors intersect all labels within the namespace and preserve endpo
   const ips = (items) => compile(items).endpoints.map((e) => addresses(e).map((p) => p.address));
   assert.deepEqual(ips(data), [['10.0.0.5'], [], [], ['10.0.0.1', '10.0.0.2']]);
   assert.deepEqual(ips(data.reverse()), [['10.0.0.5'], [], [], ['10.0.0.1', '10.0.0.2']]);
+});
+
+test('mesh ports index exact hosts once per listener and retain namespace and rule ordering', () => {
+  const services = {
+    apiVersion: 'v1',
+    kind: 'ServiceList',
+    items: [
+      { metadata: { name: 'reports', namespace: 'sales' }, spec: { ports: [{ name: 'http', port: 8001 }] } },
+      {
+        metadata: { name: 'receipts', namespace: 'sales' },
+        spec: {
+          ports: [
+            { name: 'http', port: 8001 },
+            { name: 'http-alt', port: 8002 },
+          ],
+        },
+      },
+      { metadata: { name: 'receipts', namespace: 'other' }, spec: { ports: [{ name: 'http', port: 8003 }] } },
+    ],
+  };
+  const rules = {
+    apiVersion: 'networking.istio.io/v1',
+    kind: 'VirtualServiceList',
+    items: [
+      {
+        metadata: { name: 'sales', namespace: 'sales' },
+        spec: {
+          hosts: ['reports', 'receipts', 'receipts.sales.svc.custom.local'],
+          http: [{ directResponse: { status: 202 } }],
+        },
+      },
+    ],
+  };
+  const result = compile([services, rules], { clusterDomain: 'custom.local' });
+  const routes = new Map(
+    result.routes.map((r) => [
+      r.name,
+      r.virtual_hosts.map((h) => [h.domains[0], h.routes[0].direct_response?.status]),
+    ]),
+  );
+  assert.deepEqual(routes.get('8001'), [
+    ['reports.sales.svc.custom.local', 202],
+    ['receipts.sales.svc.custom.local', 202],
+  ]);
+  assert.deepEqual(routes.get('8002'), [['receipts.sales.svc.custom.local', 202]]);
+  assert.deepEqual(routes.get('8003'), [['receipts.other.svc.custom.local', undefined]]);
+  assert.deepEqual(result.warnings, []);
 });
 
 test('mesh routes combine exact and wildcard hosts in order on the matching listener only', () => {

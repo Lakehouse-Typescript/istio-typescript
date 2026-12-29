@@ -75,6 +75,18 @@ test(
     for (let i = 0; i < 100 && counts.at(-1) !== 1; i++) await delay(30);
     assert.deepEqual(errors, []);
     assert.equal(counts.at(-1), 1);
+    const listed = await Promise.all(
+      ['/api/v1/namespaces/default/services', slicePath].map(async (path) =>
+        (await client(url + path)).json(),
+      ),
+    );
+    const fromList = compile(listed).endpoints.find((e) =>
+      e.cluster_name.endsWith('catalog.default.svc.cluster.local'),
+    );
+    assert.deepEqual(fromList.endpoints[0].lb_endpoints[0].endpoint.address.socket_address, {
+      address: '10.2.0.5',
+      port_value: 9000,
+    });
     await change(slicePath + '/catalog-a');
     for (let i = 0; i < 100 && counts.at(-1) !== 0; i++) await delay(30);
     assert.equal(counts.at(-1), 0);

@@ -470,6 +470,9 @@ export function key(r: Resource) {
   return r.metadata.namespace + '/' + r.metadata.name;
 }
 
+// Kubernetes may omit kind and apiVersion on members of a typed collection.
+const listKinds = new Map(resource.options.map(({ shape }) => [shape.kind.value + 'List', shape] as const));
+
 export function parseManifests(input: string | readonly unknown[]): Resource[] {
   const errors: string[] = [];
   const resources: Resource[] = [];
@@ -483,12 +486,39 @@ export function parseManifests(input: string | readonly unknown[]): Resource[] {
       value &&
       typeof value === 'object' &&
       'kind' in value &&
-      value.kind === 'List' &&
+      typeof value.kind === 'string' &&
       'items' in value &&
       Array.isArray(value.items)
     ) {
-      value.items.forEach((item, i) => add(item, where + '.items[' + i + ']', depth + 1));
-      return;
+      if (value.kind === 'List') {
+        value.items.forEach((item, i) => add(item, where + '.items[' + i + ']', depth + 1));
+        return;
+      }
+      const shape = listKinds.get(value.kind);
+      if (shape) {
+        const kind = shape.kind.value;
+        const apiVersion = 'apiVersion' in value ? value.apiVersion : undefined;
+        if (!shape.apiVersion.safeParse(apiVersion).success) {
+          errors.push(where + ': invalid apiVersion for ' + value.kind);
+          return;
+        }
+        value.items.forEach((item, i) => {
+          const path = where + '.items[' + i + ']';
+          if (
+            !item ||
+            typeof item !== 'object' ||
+            Array.isArray(item) ||
+            (item.kind !== undefined && item.kind !== kind) ||
+            (item.apiVersion !== undefined && item.apiVersion !== apiVersion)
+          ) {
+            errors.push(path + ': expected ' + apiVersion + ' ' + kind);
+            return;
+          }
+          const member = item.kind && item.apiVersion ? item : { ...item, kind, apiVersion };
+          add(member, path, depth + 1);
+        });
+        return;
+      }
     }
     const result = resource.safeParse(value);
     if (!result.success) {

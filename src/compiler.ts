@@ -192,6 +192,26 @@ export function compileResources(resources: Resource[], options: CompileOptions)
   }
   const result: Snapshot = { ...clustersFor(services), listeners: [], routes: [], warnings };
   const used = new Set<VS>();
+  // Each exact mesh host can only match its registered service ports. Preserve
+  // the resource order across wildcard and exact rules on every listener.
+  const candidates = selected === 'mesh' && listeners.size > 1 ? new Map<number, VS[]>() : undefined;
+  if (candidates) {
+    for (const v of virtuals) {
+      const ports = new Set<number>();
+      const wildcard = v.spec.hosts.some((host) => host.startsWith('*'));
+      if (!wildcard) {
+        for (const host of v.spec.hosts) {
+          const service = services.get(fqdn(host, v.metadata.namespace, domain));
+          for (const p of service?.ports ?? []) ports.add(p.number);
+        }
+      }
+      for (const port of wildcard ? listeners.keys() : ports) {
+        const list = candidates.get(port);
+        if (list) list.push(v);
+        else candidates.set(port, [v]);
+      }
+    }
+  }
   for (const l of listeners.values()) {
     const { port } = l,
       name = String(port);
@@ -199,7 +219,7 @@ export function compileResources(resources: Resource[], options: CompileOptions)
     // Mesh listener hosts are concrete service names. Gateways can also carry namespace patterns.
     const meshHosts = selected === 'mesh' && virtuals.length ? new Set(l.hosts) : undefined;
     let tcp: Record<string, unknown> | undefined;
-    for (const v of virtuals) {
+    for (const v of candidates ? (candidates.get(port) ?? []) : virtuals) {
       const ns = v.metadata.namespace;
       const hosts = new Set<string>();
       for (const h of v.spec.hosts) {

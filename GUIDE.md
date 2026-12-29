@@ -116,6 +116,21 @@ The server validates all views before publishing an update. Inspect `server.vers
 
 ## Discover Kubernetes workloads
 
+Pass parsed Kubernetes collection responses straight to the compiler. This example combines a
+`ServiceList`, an `EndpointSliceList`, and a VirtualService for the same namespace.
+
+```js
+import { compile } from 'istio-typescript';
+
+const snapshot = compile([services, endpointSlices, virtualService], { namespace: 'sales' });
+console.log(snapshot.endpoints);
+```
+
+Each typed list supplies its API version and resource kind to members that omit those fields.
+The same inputs work with `analyze`, `startControlPlane`, and `server.update`. Include every
+page of a paginated collection for a complete snapshot. The compiler checks explicit item types
+and duplicate resource names across pages. For continuous updates, use `watchKubernetes`.
+
 Use a local Kubernetes API proxy with list and watch access to the chosen namespace.
 
 ```sh

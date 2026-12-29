@@ -36,7 +36,10 @@ const usage = `Usage: ${cliName} <command> [options]
 
 Options:
   -h, --help  Show this help
-  --version   Print the version`;
+  --version   Print the version
+
+Example:
+  ${cliName} analyze -f manifests.yaml`;
 
 function read(files: string[]) {
   const paths = files.flatMap((file) =>

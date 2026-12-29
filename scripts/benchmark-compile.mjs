@@ -9,13 +9,14 @@ function mesh(scenario) {
   for (let i = 0; i < count; i++) {
     const name = 'svc-' + i;
     const labels = { team: 'store', app: name };
+    const port = scenario === 'listeners' ? 8080 + (i % 500) : 8080;
     items.push({
       apiVersion: 'v1',
       kind: 'Service',
       metadata: { name },
-      spec: { selector: labels, ports: [{ name: 'http', port: 8080 }] },
+      spec: { selector: labels, ports: [{ name: 'http', port }] },
     });
-    if (scenario === 'routes') {
+    if (scenario === 'routes' || scenario === 'listeners') {
       items.push({
         apiVersion: 'networking.istio.io/v1',
         kind: 'VirtualService',
@@ -45,16 +46,17 @@ function mesh(scenario) {
   return items;
 }
 
-for (const scenario of ['selectors', 'slices', 'routes']) {
+for (const scenario of ['selectors', 'slices', 'routes', 'listeners']) {
   const items = mesh(scenario);
   const times = [];
   for (let i = 0; i < 12; i++) {
     const start = performance.now();
     const snapshot = compile(items);
     if (i >= 3) times.push(performance.now() - start);
-    assert.equal(snapshot.routes[0].virtual_hosts.length, count);
+    assert.equal(snapshot.routes.length, scenario === 'listeners' ? Math.min(500, count) : 1);
+    assert.equal(snapshot.routes.reduce((n, route) => n + route.virtual_hosts.length, 0), count);
     assert.equal(snapshot.warnings.length, 0);
-    if (scenario !== 'routes')
+    if (scenario === 'selectors' || scenario === 'slices')
       assert(snapshot.endpoints.every((e) => e.endpoints[0].lb_endpoints.length === 1));
   }
   console.log({ services: count, scenario, medianMs: times.sort((a, b) => a - b)[4] });
