@@ -143,3 +143,62 @@ test('service publication changes and slice readiness agree with fresh compilati
   delete data[0].spec.publishNotReadyAddresses;
   update('full', 1, 1);
 });
+
+test('route changes reuse the current endpoints across promotion, rollback and removal', async (t) => {
+  const data = parseManifests(readFileSync(new URL('../examples/reviews.yaml', import.meta.url), 'utf8'));
+  const update = await incremental(t, data);
+  const [entry, , virtual] = data;
+  const rule = virtual.spec.http[1];
+  const preview = rule.route[0].destination;
+  preview.subset = 'stable';
+  update('routes', 0, 1);
+  entry.spec.endpoints[1].ports.http++;
+  update('endpoints', 1, 2);
+  preview.subset = 'canary';
+  update('routes', 0, 1);
+  rule.match[0].headers['x-preview'].exact = 'inside';
+  update('routes', 0, 1);
+  data.pop();
+  update('routes', 0, 1);
+  data.push(virtual);
+  update('routes', 0, 1);
+  data.reverse();
+  update('unchanged', 0, 0);
+  rule.rewrite.uri = '/checkout/';
+  entry.spec.endpoints[1].ports.http++;
+  update('full', 1, 3);
+});
+
+test('a rejected route leaves every workload on its previous revision', async (t) => {
+  const data = parseManifests(readFileSync(new URL('../examples/reviews.yaml', import.meta.url), 'utf8'));
+  const plane = await startControlPlane(data, {
+    port: 0,
+    views: { blue: { labels: { team: 'blue' } }, green: { labels: { team: 'green' } } },
+  });
+  t.after(() => plane.close());
+  const initial = plane.version;
+  const rule = data[2].spec.http[1];
+  rule.match[0].sourceLabels = { team: 'green' };
+  rule.route[0].destination.subset = 'missing';
+  assert.throws(() => plane.update(data), /unknown subset/);
+  assert.equal(plane.version, initial);
+  rule.route[0].destination.subset = 'canary';
+  plane.update(data);
+  assert.deepEqual(plane.lastUpdate, { mode: 'routes', servicesRebuilt: 0, resourcesEncoded: 1 });
+  for (const team of ['blue', 'green']) {
+    assert.equal(plane.viewVersions[team], analyze(data, { labels: { team } }).version);
+  }
+});
+
+test('TCP route changes refresh the listener when keeping upstream data', async (t) => {
+  const [entry, rule, virtual] = parseManifests(
+    readFileSync(new URL('../examples/reviews.yaml', import.meta.url), 'utf8'),
+  );
+  entry.spec.ports[0].protocol = 'TCP';
+  delete virtual.spec.http;
+  const destination = { host: entry.spec.hosts[0], subset: 'stable' };
+  virtual.spec.tcp = [{ route: [{ destination }] }];
+  const update = await incremental(t, [entry, rule, virtual]);
+  destination.subset = 'canary';
+  update('routes', 0, 1);
+});

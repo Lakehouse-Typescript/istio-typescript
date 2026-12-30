@@ -80,13 +80,35 @@ export function sortedResources(input: string | readonly unknown[]) {
     return left < right ? -1 : left > right ? 1 : 0;
   });
 }
-export function compileResources(resources: Resource[], options: CompileOptions): Snapshot {
+export function upstreams(resources: Resource[], options: CompileOptions) {
+  const services = registry(
+    resources,
+    options.namespace ?? 'default',
+    options.clusterDomain ?? 'cluster.local',
+  );
+  const assignments = clustersFor(services);
+  // Route compilation needs aliases, ports and policies. Keep endpoint data in the assignments only.
+  const routing = new Map(
+    [...services].map(([name, service]) => [
+      name,
+      { ...service, ports: service.ports.map(({ number, protocol }) => ({ number, protocol })) },
+    ]),
+  );
+  return { ...assignments, routing };
+}
+type Inputs = Pick<Snapshot, 'clusters' | 'endpoints'> & Pick<ReturnType<typeof upstreams>, 'routing'>;
+
+export function compileResources(
+  resources: Resource[],
+  options: CompileOptions,
+  inputs: Inputs = upstreams(resources, options),
+): Snapshot {
   const namespace = options.namespace ?? 'default',
     domain = options.clusterDomain ?? 'cluster.local';
   const bind = options.bind ?? '127.0.0.1';
   check(isIP(bind), 'Listener bind must be an IP address');
   const selected = gatewayName(options.gateway ?? 'mesh', namespace);
-  const services = registry(resources, namespace, domain);
+  const { routing: services, clusters, endpoints } = inputs;
   const virtuals = of(resources, 'VirtualService'),
     gateways = of(resources, 'Gateway');
   const warnings: string[] = [];
@@ -190,7 +212,7 @@ export function compileResources(resources: Resource[], options: CompileOptions)
     }
     return keyPolicy;
   }
-  const result: Snapshot = { ...clustersFor(services), listeners: [], routes: [], warnings };
+  const result: Snapshot = { clusters, endpoints, listeners: [], routes: [], warnings };
   const used = new Set<VS>();
   // Each exact mesh host can only match its registered service ports. Preserve
   // the resource order across wildcard and exact rules on every listener.

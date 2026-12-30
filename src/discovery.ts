@@ -445,6 +445,7 @@ export async function startControlPlane(input: string | readonly unknown[], opti
         mode:
           stats.find((s) => s.mode === 'full')?.mode ??
           stats.find((s) => s.mode === 'endpoints')?.mode ??
+          stats.find((s) => s.mode === 'routes')?.mode ??
           'unchanged',
         servicesRebuilt: stats.reduce((n, s) => n + s.servicesRebuilt, 0),
         resourcesEncoded: stats.reduce((n, s) => n + s.resourcesEncoded, 0),

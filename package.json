@@ -57,8 +57,10 @@
     "prepack": "npm run build",
     "start": "node dist/cli.js",
     "demo": "npm run build && node examples/demo.mjs",
-    "lint": "npm run typecheck && npm run lint:format",
-    "lint:format": "prettier --check \"src/*.ts\" \"test/*.mjs\" \"scripts/*.mjs\" \"examples/*.mjs\"",
+    "lint": "node scripts/lint.mjs && npm run typecheck && npm run lint:format",
+    "lint:folders": "node scripts/lint.mjs --folders",
+    "lint:code": "oxlint . --disable-nested-config --format unix",
+    "lint:format": "node scripts/lint-format.mjs \"src/*.ts\" \"test/*.mjs\" \"scripts/*.mjs\" \"examples/*.mjs\"",
     "coverage": "npm run build && node --test --experimental-test-coverage --test-coverage-include=\"dist/**/*.js\" test/*.test.mjs",
     "check:package": "npm run build && node scripts/check-package.mjs"
   },
@@ -73,6 +75,7 @@
     "@types/node": ">=22.0.0",
     "envoy-typescript": ">=0.1.0",
     "kubernetes-typescript": ">=0.3.0",
+    "oxlint": ">=1.95.0",
     "prettier": ">=3.0.0",
     "typescript": ">=5.9.0"
   }

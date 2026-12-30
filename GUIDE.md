@@ -141,7 +141,7 @@ Grant list and watch permissions for Services, Pods, EndpointSlices, ServiceEntr
 
 The initial list publishes immediately. Watch updates share a 20 ms batching window. Set `batchMs: 0` for immediate delivery. Changes to resource versions and managed fields alone advance the watch cursor silently. TCP ports on mixed-protocol Services stay available, and `analyze` lists skipped UDP and SCTP ports.
 
-Each update validates the input. Endpoint changes rebuild the affected services and reuse existing route and listener data. A WorkloadEntry change rebuilds only ServiceEntries whose selectors match its old or new labels in the same namespace. Labels in `spec.labels` override keys in `metadata.labels`. Structural changes such as a new routing policy trigger a full compile. Both paths reuse encoded resources with identical contents. Inspect `server.lastUpdate` for the compilation mode, services rebuilt and resources encoded across all views.
+Each update validates the input. Endpoint changes rebuild the affected services and reuse existing route and listener data. A WorkloadEntry change rebuilds only ServiceEntries whose selectors match its old or new labels in the same namespace. Labels in `spec.labels` override keys in `metadata.labels`. When only VirtualServices change, the `routes` mode reuses the current clusters and endpoints, validates all destinations again, and updates the HTTP routes and TCP listeners. Changes to a DestinationRule, or to routes and endpoints together, trigger a full compile. All modes reuse encoded resources with identical contents. Inspect `server.lastUpdate` for the compilation mode, services rebuilt and resources encoded across all views.
 
 ## Authorize gateway traffic
 

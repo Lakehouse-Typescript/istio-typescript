@@ -275,7 +275,7 @@ export function registry(
   return services;
 }
 
-function policyFor(service: Service, port: number, subset?: string): TrafficPolicy {
+function policyFor(service: Pick<Service, 'rule'>, port: number, subset?: string): TrafficPolicy {
   function effective(p?: TrafficPolicy) {
     return p?.portLevelSettings?.find((s) => s.port.number === port) ?? p;
   }
@@ -285,7 +285,7 @@ function policyFor(service: Service, port: number, subset?: string): TrafficPoli
   };
 }
 
-export function httpHash(service: Service, port: number, subset?: string) {
+export function httpHash(service: Pick<Service, 'rule'>, port: number, subset?: string) {
   const lb = policyFor(service, port, subset).loadBalancer;
   if (!lb || !('consistentHash' in lb)) return;
   const hash = lb.consistentHash;

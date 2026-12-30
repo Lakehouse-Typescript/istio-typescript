@@ -1,22 +1,24 @@
 import { isDeepStrictEqual } from 'node:util';
-import { compileResources, type CompileOptions, type Snapshot } from './compiler.js';
+import { compileResources, upstreams, type CompileOptions, type Snapshot } from './compiler.js';
 import { key, type OfKind, type Resource } from './manifest.js';
 import { clustersFor, fqdn, matches, of, registry, workloadSelector } from './registry.js';
 
 export interface UpdateStats {
-  mode: 'full' | 'endpoints' | 'unchanged';
+  mode: 'full' | 'endpoints' | 'routes' | 'unchanged';
   servicesRebuilt: number;
   resourcesEncoded: number;
 }
 export interface Compilation {
   resources: Resource[];
   snapshot: Snapshot;
+  routing: ReturnType<typeof upstreams>['routing'];
   stats: UpdateStats;
 }
 const id = (r: Resource) => r.kind + '/' + key(r);
 
 // Use both sides of a move: a relabeled pod or slice can leave one service and join another.
-function affectedHosts(previous: Resource[], resources: Resource[], domain: string) {
+function changes(previous: Resource[], resources: Resource[], domain: string) {
+  let routes = false;
   const before = new Map(previous.map((r) => [id(r), r]));
   const hosts = new Set<string>(),
     pods = new Set<string>();
@@ -24,7 +26,8 @@ function affectedHosts(previous: Resource[], resources: Resource[], domain: stri
   const workloads: OfKind<'WorkloadEntry'>[] = [];
   function inspect(r: Resource) {
     const ns = r.metadata.namespace;
-    if (r.kind === 'Pod') {
+    if (r.kind === 'VirtualService') routes = true;
+    else if (r.kind === 'Pod') {
       pods.add(key(r));
       const labels = podLabels.get(ns) ?? [];
       labels.push(r.metadata.labels);
@@ -48,6 +51,7 @@ function affectedHosts(previous: Resource[], resources: Resource[], domain: stri
     } else if (!inspect(r) || (old && !inspect(old))) return;
   }
   for (const old of before.values()) if (!inspect(old)) return;
+  if (routes) return hosts.size || pods.size || workloads.length ? undefined : 'routes';
   if (pods.size) {
     for (const service of of(resources, 'Service')) {
       const { namespace, name } = service.metadata;
@@ -86,18 +90,34 @@ export function reconcile(
   previous?: Compilation,
 ): Compilation {
   const domain = options.clusterDomain ?? 'cluster.local';
-  const hosts = previous && affectedHosts(previous.resources, resources, domain);
+  const hosts = previous && changes(previous.resources, resources, domain);
   if (!previous || !hosts) {
-    const snapshot = compileResources(resources, options);
-    const servicesRebuilt =
-      of(resources, 'Service').filter((s) => s.spec.ports.some((p) => !p.protocol || p.protocol === 'TCP'))
-        .length + of(resources, 'ServiceEntry').reduce((count, e) => count + e.spec.hosts.length, 0);
-    return { resources, snapshot, stats: { mode: 'full', servicesRebuilt, resourcesEncoded: 0 } };
+    const inputs = upstreams(resources, options);
+    const snapshot = compileResources(resources, options, inputs);
+    const { routing } = inputs;
+    return {
+      resources,
+      routing,
+      snapshot,
+      stats: { mode: 'full', servicesRebuilt: routing.size, resourcesEncoded: 0 },
+    };
+  }
+  const { routing } = previous;
+  if (hosts === 'routes') {
+    // Validate the whole route graph again, including shadowed routes and TCP listener actions.
+    const { clusters, endpoints } = previous.snapshot;
+    const snapshot = compileResources(resources, options, { routing, clusters, endpoints });
+    return {
+      resources,
+      routing,
+      snapshot,
+      stats: { mode: 'routes', servicesRebuilt: 0, resourcesEncoded: 0 },
+    };
   }
   const stats: UpdateStats = { mode: 'unchanged', servicesRebuilt: 0, resourcesEncoded: 0 };
-  if (!hosts.size) return { resources, snapshot: previous.snapshot, stats };
+  if (!hosts.size) return { resources, routing, snapshot: previous.snapshot, stats };
   const services = registry(resources, options.namespace ?? 'default', domain, hosts);
-  if (!services.size) return { resources, snapshot: previous.snapshot, stats };
+  if (!services.size) return { resources, routing, snapshot: previous.snapshot, stats };
   const partial = clustersFor(services, true);
   const clusters = new Map(partial.clusters.map((c) => [c.name, c]));
   const endpoints = new Map(partial.endpoints.map((e) => [e.cluster_name, e]));
@@ -109,6 +129,7 @@ export function reconcile(
   };
   return {
     resources,
+    routing,
     snapshot,
     stats: { mode: 'endpoints', servicesRebuilt: services.size, resourcesEncoded: 0 },
   };
