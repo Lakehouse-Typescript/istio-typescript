@@ -36,7 +36,7 @@ const usage = `Usage: ${cliName} <command> [options]
 
 Options:
   -h, --help  Show this help
-  --version   Print the version
+  --version   Print the installed version
 
 Example:
   ${cliName} analyze -f manifests.yaml`;

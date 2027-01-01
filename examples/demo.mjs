@@ -1,3 +1,5 @@
+// Run `npm run demo` from the repository root.
+
 import { once } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createServer, get } from 'node:http';
