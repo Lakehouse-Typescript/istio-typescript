@@ -28,11 +28,13 @@
   "exports": {
     "./errors": {
       "types": "./dist/error-catalog.d.ts",
-      "import": "./dist/error-catalog.js"
+      "import": "./dist/error-catalog.js",
+      "module-sync": "./dist/error-catalog.js"
     },
     ".": {
       "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
+      "import": "./dist/index.js",
+      "module-sync": "./dist/index.js"
     },
     "./package.json": "./package.json"
   },
