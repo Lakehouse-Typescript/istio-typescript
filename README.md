@@ -2,7 +2,7 @@
 
 Compile Istio and Kubernetes routing rules into Envoy v3 configuration in Node.js. Inspect the routes locally or send live updates to Envoy over gRPC.
 
-Node.js 22.13+ · [`istio-typescript` on npm](https://www.npmjs.com/package/istio-typescript) · [Quick start](#quick-start) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/istio-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/istio-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
+Node.js 22.13+ · [`istio-typescript` on npm](https://www.npmjs.com/package/istio-typescript) · [Quick start](#quick-start) · [Install from source](#install-from-source) · [CLI](#command-line) · [Features](https://github.com/Lakehouse-Typescript/istio-typescript/blob/main/FEATURES.md) · [Guide](https://github.com/Lakehouse-Typescript/istio-typescript/blob/main/GUIDE.md) · [Ecosystem](https://github.com/Lakehouse-Typescript/lakehouse-ecosystem-docs) · [Apache 2.0](LICENSE) · [Notice](NOTICE)
 
 <a id="try-it-locally"></a>
 
@@ -29,6 +29,18 @@ See the [manifest](examples/reviews.yaml) for the rule that matches the header. 
 After `npm run build`, use `node dist/cli.js --help` for options or `node dist/cli.js --version` to check the version. The installed command is `istio`.
 
 Run `node dist/cli.js analyze -f examples/reviews.yaml` to check the sample routing rules. The report lists three clusters and one listener. See [Envoy TypeScript](https://github.com/Lakehouse-Typescript/envoy-typescript) to follow an HTTP request from the proxy to its upstream.
+
+## Install from source
+
+From the repository root, install this checkout in a temporary project. The last command prints the version of the installed `istio` CLI.
+
+```sh
+npm install
+app=$(mktemp -d)
+npm pack --silent --pack-destination "$app"
+npm --prefix "$app" install "$app"/*.tgz
+"$app/node_modules/.bin/istio" --version
+```
 
 ## Guides
 

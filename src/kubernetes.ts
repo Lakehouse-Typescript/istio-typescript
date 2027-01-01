@@ -243,3 +243,5 @@ export async function watchKubernetes(options: KubernetesOptions, apply: (items:
     },
   };
 }
+
+export type { Kind as ResourceKind };
