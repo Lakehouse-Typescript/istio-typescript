@@ -1,6 +1,6 @@
 {
   "name": "istio-typescript",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Compile Istio and Kubernetes resources into Envoy v3 configuration with a TypeScript control plane.",
   "keywords": [
     "istio",
