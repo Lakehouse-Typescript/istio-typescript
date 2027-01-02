@@ -1,4 +1,4 @@
-# Istio TypeScript
+# Istio TypeScript - Turn Kubernetes routing rules into Envoy configuration
 
 Compile Istio and Kubernetes routing rules into Envoy v3 configuration in Node.js. Inspect the routes locally or send live updates to Envoy over gRPC.
 

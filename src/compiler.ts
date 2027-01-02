@@ -3,36 +3,17 @@ import { downstreamSocket } from './tls.js';
 import { isIP } from 'node:net';
 import {
   key,
-  parseManifests,
-  type Labels,
   type Resource,
   type DownstreamTls,
   type Match,
   type OfKind,
   type Target,
 } from './manifest.js';
-import {
-  ads,
-  check,
-  clusterName,
-  clustersFor,
-  fqdn,
-  httpHash,
-  matches,
-  of,
-  registry,
-  socket,
-} from './registry.js';
+import { ads, check, clusterName, fqdn, httpHash, matches, of, socket } from './registry.js';
 import { forward, httpRoute } from './routes.js';
+import { type CompileOptions, intersect, sortedResources, upstreams } from './resources.js';
+export { type CompileOptions, sortedResources, upstreams } from './resources.js';
 
-export interface CompileOptions {
-  namespace?: string;
-  clusterDomain?: string;
-  bind?: string;
-  /** Select namespace/name for gateway mode. The default mode is mesh. */
-  gateway?: string;
-  labels?: Labels;
-}
 export interface Snapshot {
   clusters: { name: string; [k: string]: unknown }[];
   endpoints: { cluster_name: string; [k: string]: unknown }[];
@@ -55,46 +36,10 @@ interface Listener {
 function gatewayName(name: string, ns: string) {
   return name === 'mesh' || name.includes('/') ? name : ns + '/' + name;
 }
-function covers(pattern: string, host: string) {
-  return pattern === '*' || pattern === host || (pattern.startsWith('*.') && host.endsWith(pattern.slice(1)));
-}
-function intersect(pattern: string, host: string, ns: string, gatewayNs: string) {
-  const parts = pattern.split('/');
-  if (parts.length === 2) {
-    if (!['*', ns].includes(parts[0] === '.' ? gatewayNs : parts[0])) return;
-    pattern = parts[1];
-  }
-  if (covers(pattern, host)) return host;
-  if (covers(host, pattern)) return pattern;
-}
 const typed = (type: string) => 'type.googleapis.com/envoy.extensions.filters.' + type;
 
 export function compile(input: string | readonly unknown[], options: CompileOptions = {}): Snapshot {
   return compileResources(sortedResources(input), options);
-}
-export function sortedResources(input: string | readonly unknown[]) {
-  // Kubernetes list order can change between relists. Preserve only the order inside each resource.
-  return parseManifests(input).sort((a, b) => {
-    const left = a.kind + '/' + key(a),
-      right = b.kind + '/' + key(b);
-    return left < right ? -1 : left > right ? 1 : 0;
-  });
-}
-export function upstreams(resources: Resource[], options: CompileOptions) {
-  const services = registry(
-    resources,
-    options.namespace ?? 'default',
-    options.clusterDomain ?? 'cluster.local',
-  );
-  const assignments = clustersFor(services);
-  // Route compilation needs aliases, ports and policies. Keep endpoint data in the assignments only.
-  const routing = new Map(
-    [...services].map(([name, service]) => [
-      name,
-      { ...service, ports: service.ports.map(({ number, protocol }) => ({ number, protocol })) },
-    ]),
-  );
-  return { ...assignments, routing };
 }
 type Inputs = Pick<Snapshot, 'clusters' | 'endpoints'> & Pick<ReturnType<typeof upstreams>, 'routing'>;
 
